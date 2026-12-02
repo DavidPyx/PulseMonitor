@@ -4,7 +4,7 @@ PulseMonitor is a cross-platform desktop system monitor built with Python and
 PySide6. Linux is the primary development platform, with Windows 10/11 support
 planned.
 
-Current version: **v1.0**
+Current version: **v2.0**
 
 ## Project status
 
