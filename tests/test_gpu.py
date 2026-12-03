@@ -36,6 +36,37 @@ class IntelGpuTelemetryTests(unittest.TestCase):
         self.assertIsNone(parse_intel_gpu_sample({"engines": {}}))
         self.assertIsNone(parse_intel_gpu_sample({"frequency": {"actual": 300}}))
 
+    def test_extracts_per_process_gpu_engine_usage(self) -> None:
+        sample = parse_intel_gpu_sample(
+            {
+                "engines": {"Render/3D": {"busy": 25.0}},
+                "clients": {
+                    "first-client": {
+                        "pid": "123",
+                        "engine-classes": {
+                            "Render/3D": {"busy": "12.5"},
+                            "Video": {"busy": "8.0"},
+                        },
+                    },
+                    "second-client": {
+                        "pid": "123",
+                        "engine-classes": {
+                            "Render/3D": {"busy": "17.0"},
+                        },
+                    },
+                    "invalid-pid": {
+                        "pid": "unknown",
+                        "engine-classes": {"Render/3D": {"busy": "99.0"}},
+                    },
+                },
+            }
+        )
+
+        self.assertEqual(
+            sample.process_usage_percent_by_pid,
+            ((123, 17.0),),
+        )
+
     @patch("src.monitoring.platforms.linux_gpu.get_intel_gpu_model", return_value="Test GPU")
     def test_consumes_incremental_json_samples(self, get_model) -> None:
         monitor = IntelGpuTopMonitor()

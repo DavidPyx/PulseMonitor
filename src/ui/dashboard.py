@@ -1,48 +1,257 @@
 """Main application dashboard window."""
 
 import logging
-from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
 import psutil
-from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QCloseEvent, QShowEvent
+from PySide6.QtCore import (
+    QEasingCurve,
+    QObject,
+    QPropertyAnimation,
+    QThread,
+    QSize,
+    Signal,
+    Slot,
+    QTimer,
+    Qt,
+    QVariantAnimation,
+)
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QIcon,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QPixmap,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
     QDialog,
     QFrame,
+    QFileDialog,
+    QGraphicsOpacityEffect,
     QGridLayout,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
-    QTabWidget,
+    QStackedWidget,
+    QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from src.core.temperature_units import (
+    TemperatureUnit,
+    celsius_to_fahrenheit,
+    fahrenheit_to_celsius,
+    from_celsius,
+    unit_symbol,
+)
 from src.ui.components.live_graph import GraphSeries, LiveGraph
+from src.ui.components.smooth_scroll_area import SmoothScrollArea
+from src.ui.components.smooth_scroll_table import SmoothScrollTable
 from src.monitoring.cpu import get_cpu_model, get_cpu_usage
 from src.monitoring.gpu import GpuMonitor, GpuSample
 from src.monitoring.memory import get_memory_usage
 from src.monitoring.network import NetworkRateMonitor, NetworkRates
+from src.monitoring.processes import ProcessMonitor
 from src.monitoring.storage import get_storage_usage
+from src.monitoring.temperature import (
+    TemperatureMonitoringUnavailable,
+    TemperatureReading,
+    get_temperature_readings,
+)
 from src.monitoring.usage import ResourceUsage
+from src.services.notifications import (
+    DesktopNotificationService,
+    ThresholdNotificationMonitor,
+)
+from src.services.statistics_export import export_statistics_csv
 from src.services.settings import SettingsService
+from src.ui.process_manager import ProcessManagerPage
 from src.ui.settings import SettingsDialog
-from src.ui.theme import stylesheet_for
+from src.ui.theme import stylesheet_for, theme_colors
 
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class _MetricsSample:
+    cpu_usage: float | None
+    memory_usage: ResourceUsage | None
+    storage_usage: ResourceUsage | None
+    network_rates: NetworkRates | None
+    network_error: str | None
+
+
+class _MetricsLoadWorker(QObject):
+    finished = Signal(object)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._network_monitor = NetworkRateMonitor()
+
+    @Slot()
+    def prime_cpu(self) -> None:
+        try:
+            get_cpu_usage()
+        except (OSError, psutil.Error):
+            logger.exception("Unable to initialize CPU usage sampling")
+
+    @Slot()
+    def sample(self) -> None:
+        cpu_usage: float | None = None
+        try:
+            cpu_usage = get_cpu_usage()
+        except (OSError, psutil.Error):
+            logger.exception("Unable to collect CPU usage")
+
+        memory_usage: ResourceUsage | None = None
+        try:
+            memory_usage = get_memory_usage()
+        except (OSError, psutil.Error):
+            logger.exception("Unable to collect memory usage")
+        if memory_usage is not None and not isinstance(memory_usage, ResourceUsage):
+            logger.error("memory collector returned an invalid result")
+            memory_usage = None
+
+        storage_usage: ResourceUsage | None = None
+        try:
+            storage_usage = get_storage_usage()
+        except (OSError, psutil.Error):
+            logger.exception("Unable to collect storage usage")
+        if storage_usage is not None and not isinstance(
+            storage_usage,
+            ResourceUsage,
+        ):
+            logger.error("storage collector returned an invalid result")
+            storage_usage = None
+
+        network_rates: NetworkRates | None = None
+        network_error: str | None = None
+        try:
+            network_rates = self._network_monitor.sample()
+        except (OSError, psutil.Error) as error:
+            network_error = str(error)
+            logger.exception("Unable to collect network usage")
+        if network_rates is not None and not isinstance(network_rates, NetworkRates):
+            network_error = "network collector returned an invalid result"
+            logger.error(network_error)
+            network_rates = None
+
+        self.finished.emit(
+            _MetricsSample(
+                cpu_usage,
+                memory_usage,
+                storage_usage,
+                network_rates,
+                network_error,
+            )
+        )
+
+
+class _TemperatureLoadWorker(QObject):
+    finished = Signal(tuple)
+    unavailable = Signal(str)
+    failed = Signal(str)
+
+    @Slot()
+    def sample(self) -> None:
+        try:
+            readings = get_temperature_readings()
+        except TemperatureMonitoringUnavailable as error:
+            self.unavailable.emit(str(error))
+        except (OSError, psutil.Error) as error:
+            self.failed.emit(str(error))
+        else:
+            self.finished.emit(readings)
+
+
 class Dashboard(QMainWindow):
     """Top-level window for the PulseMonitor desktop application."""
+
+    _COLLAPSED_SIDEBAR_WIDTH = 60
+    _EXPANDED_SIDEBAR_WIDTH = 184
+    _PROCESS_PAGE_INDEX = 2
+    _metrics_refresh_requested = Signal()
+    _temperature_refresh_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("PulseMonitor")
         self.setMinimumSize(800, 600)
         self.resize(1040, 720)
+        self._monitoring_paused = False
+        self._quit_requested = False
+        self._shutdown_complete = False
+        logo_path = Path(__file__).resolve().parents[2] / "PulseMonitor.png"
+        self._logo_pixmap = QPixmap(str(logo_path))
+        if self._logo_pixmap.isNull():
+            logger.warning("Unable to load application logo from %s", logo_path)
+        else:
+            self.setWindowIcon(QIcon(self._logo_pixmap))
+        self._notification_service = DesktopNotificationService(
+            self,
+            QIcon(self._logo_pixmap),
+            self._show_from_tray,
+            self._toggle_monitoring,
+            self._quit_from_tray,
+        )
+        self._threshold_notifications = ThresholdNotificationMonitor(
+            self._notification_service.notify
+        )
         self._settings = SettingsService()
+        self._temperature_unit: TemperatureUnit = self._settings.temperature_unit()
+        self._last_temperature_readings: tuple[TemperatureReading, ...] = ()
+        self._overheat_alert_threshold_c = (
+            self._settings.overheating_alert_threshold_celsius()
+        )
+        self._metrics_loading = False
+        self._metrics_thread = QThread(self)
+        self._metrics_worker = _MetricsLoadWorker()
+        self._metrics_worker.moveToThread(self._metrics_thread)
+        self._metrics_thread.started.connect(self._metrics_worker.prime_cpu)
+        self._metrics_refresh_requested.connect(
+            self._metrics_worker.sample,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._metrics_worker.finished.connect(
+            self._update_metrics,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._metrics_thread.finished.connect(self._metrics_worker.deleteLater)
+        self._temperature_loading = False
+        self._temperature_thread = QThread(self)
+        self._temperature_worker = _TemperatureLoadWorker()
+        self._temperature_worker.moveToThread(self._temperature_thread)
+        self._temperature_refresh_requested.connect(
+            self._temperature_worker.sample,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._temperature_worker.finished.connect(
+            self._update_temperature_metric,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._temperature_worker.unavailable.connect(
+            self._temperature_unavailable,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._temperature_worker.failed.connect(
+            self._temperature_failed,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self._temperature_thread.finished.connect(
+            self._temperature_worker.deleteLater
+        )
 
         self._metric_values: dict[str, QLabel] = {}
         self._metric_states: dict[str, QLabel] = {}
@@ -53,14 +262,15 @@ class Dashboard(QMainWindow):
         except OSError:
             logger.exception("Unable to read processor model")
             self._cpu_model = "Processor model unavailable"
-        self._network_monitor = NetworkRateMonitor()
         self._gpu_monitor = GpuMonitor(self)
         self._gpu_monitor_started = False
 
         root = QWidget()
         root.setObjectName("dashboardRoot")
         self._root_widget = root
-        root.setStyleSheet(stylesheet_for(self._settings.theme()))
+        selected_theme = self._settings.theme()
+        root.setStyleSheet(stylesheet_for(selected_theme))
+        navigation_accent = theme_colors(selected_theme).accent
 
         layout = QVBoxLayout(root)
         layout.setContentsMargins(40, 24, 40, 28)
@@ -68,24 +278,183 @@ class Dashboard(QMainWindow):
         layout.addLayout(self._create_header())
         layout.addSpacing(18)
 
-        tabs = QTabWidget()
-        tabs.setObjectName("dashboardTabs")
-        tabs.addTab(self._create_overview_page(), "Overview")
-        tabs.addTab(self._create_graphs_page(), "Live graphs")
-        layout.addWidget(tabs, 1)
+        navigation_layout = QHBoxLayout()
+        navigation_layout.setSpacing(14)
+        self._sidebar = QFrame()
+        self._sidebar.setObjectName("navigationSidebar")
+        self._sidebar.setFixedWidth(self._COLLAPSED_SIDEBAR_WIDTH)
+        sidebar_layout = QVBoxLayout(self._sidebar)
+        sidebar_layout.setContentsMargins(8, 10, 8, 10)
+        sidebar_layout.setSpacing(6)
+
+        self._menu_button = QToolButton(self._sidebar)
+        self._menu_button.setObjectName("menuButton")
+        self._menu_button.setIcon(_navigation_icon("menu", navigation_accent))
+        self._menu_button.setIconSize(QSize(22, 22))
+        self._menu_button.setMinimumSize(44, 44)
+        self._menu_button.setToolTip("Expand navigation")
+        self._menu_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._menu_button.clicked.connect(self._toggle_sidebar)
+        sidebar_layout.addWidget(self._menu_button, 0, Qt.AlignmentFlag.AlignLeft)
+        sidebar_layout.addSpacing(8)
+
+        self._navigation_buttons: list[QToolButton] = []
+        self._navigation_icon_names: list[str] = []
+        self._sidebar_expanded = False
+        self._sidebar_animation = QVariantAnimation(self)
+        self._sidebar_animation.setDuration(260)
+        self._sidebar_animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self._sidebar_animation.valueChanged.connect(self._set_sidebar_width)
+
+        navigation_items = (
+            ("Usage", "usage"),
+            ("Graphs", "graphs"),
+            ("Processes", "processes"),
+            ("Temps", "temperature"),
+        )
+        for index, (label, icon_name) in enumerate(navigation_items):
+            button = QToolButton(self._sidebar)
+            button.setObjectName("navigationButton")
+            button.setIcon(_navigation_icon(icon_name, navigation_accent))
+            button.setIconSize(QSize(22, 22))
+            button.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonIconOnly
+            )
+            button.setToolTip(label)
+            button.setCheckable(True)
+            button.setAutoRaise(True)
+            button.setMinimumHeight(44)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.released.connect(lambda page=index: self._select_page(page))
+            self._navigation_buttons.append(button)
+            self._navigation_icon_names.append(icon_name)
+            sidebar_layout.addWidget(button)
+
+        sidebar_layout.addStretch(1)
+        self._set_sidebar_width(self._sidebar.width())
+
+        self._page_stack = QStackedWidget()
+        self._page_stack.setObjectName("dashboardPages")
+        self._page_stack.addWidget(
+            SmoothScrollArea(self._create_overview_page())
+        )
+        self._page_stack.addWidget(
+            SmoothScrollArea(self._create_graphs_page())
+        )
+        self._process_page = ProcessManagerPage(
+            ProcessMonitor(),
+            self._notification_service.notify,
+            self._settings.process_cpu_alert_threshold_percent(),
+            self._settings.process_memory_alert_threshold_percent(),
+        )
+        self._page_stack.addWidget(self._process_page)
+        temperature_page, self._temperature_status, self._temperature_table = (
+            self._create_temperature_page()
+        )
+        self._page_stack.addWidget(temperature_page)
+        self._transition_widget: QWidget | None = None
+        self._page_transition = QPropertyAnimation(self)
+        self._page_transition.setPropertyName(b"opacity")
+        self._page_transition.setDuration(180)
+        self._page_transition.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._page_transition.finished.connect(self._finish_page_transition)
+        self._select_page(0)
+
+        divider = QFrame()
+        divider.setObjectName("navigationDivider")
+        divider.setFrameShape(QFrame.Shape.VLine)
+        divider.setLineWidth(1)
+        navigation_layout.addWidget(self._sidebar)
+        navigation_layout.addWidget(divider)
+        navigation_layout.addWidget(self._page_stack, 1)
+        layout.addLayout(navigation_layout, 1)
 
         self.setCentralWidget(root)
         geometry = self._settings.window_geometry()
         if geometry is not None and not self.restoreGeometry(geometry):
             logger.warning("Unable to restore saved window geometry")
 
-        self._refresh_metrics()
         self._timer = QTimer(self)
         self._timer.setInterval(self._settings.refresh_interval_ms())
         self._timer.timeout.connect(self._refresh_metrics)
         self._timer.start()
+        self._process_timer = QTimer(self)
+        self._process_timer.setInterval(
+            self._settings.process_refresh_interval_ms()
+        )
+        self._process_timer.timeout.connect(self._refresh_processes)
+        self._process_timer.start()
         self._gpu_monitor.sample_updated.connect(self._update_gpu_sample)
         self._gpu_monitor.status_changed.connect(self._update_gpu_status)
+        self._refresh_metrics()
+
+    def _toggle_sidebar(self) -> None:
+        self._sidebar_expanded = not self._sidebar_expanded
+        self._menu_button.setToolTip(
+            "Collapse navigation" if self._sidebar_expanded else "Expand navigation"
+        )
+        self._sidebar_animation.stop()
+        self._sidebar_animation.setStartValue(self._sidebar.width())
+        self._sidebar_animation.setEndValue(
+            self._EXPANDED_SIDEBAR_WIDTH
+            if self._sidebar_expanded
+            else self._COLLAPSED_SIDEBAR_WIDTH
+        )
+        self._sidebar_animation.start()
+
+    def _set_sidebar_width(self, width: object) -> None:
+        current_width = int(width)
+        self._sidebar.setFixedWidth(current_width)
+        show_labels = current_width >= (
+            self._COLLAPSED_SIDEBAR_WIDTH + self._EXPANDED_SIDEBAR_WIDTH
+        ) // 2
+        for button, label in zip(
+            self._navigation_buttons,
+            ("Usage", "Graphs", "Processes", "Temps"),
+        ):
+            button_width = (
+                max(44, current_width - 16) if show_labels else 44
+            )
+            button.setFixedSize(button_width, 44)
+            button.setText(label if show_labels else "")
+            button.setToolButtonStyle(
+                Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+                if show_labels
+                else Qt.ToolButtonStyle.ToolButtonIconOnly
+            )
+            button.setToolTip("" if show_labels else label)
+        self._menu_button.setFixedSize(
+            max(44, current_width - 16) if show_labels else 44,
+            44,
+        )
+
+    def _select_page(self, index: int) -> None:
+        for page_index, button in enumerate(self._navigation_buttons):
+            button.setChecked(page_index == index)
+        if index == self._page_stack.currentIndex():
+            return
+
+        if self._transition_widget is not None:
+            self._page_transition.stop()
+            self._finish_page_transition()
+
+        self._page_stack.setCurrentIndex(index)
+        if index == self._PROCESS_PAGE_INDEX:
+            self._process_page.refresh()
+        page = self._page_stack.widget(index)
+        effect = QGraphicsOpacityEffect(page)
+        page.setGraphicsEffect(effect)
+        self._transition_widget = page
+        self._page_transition.setTargetObject(effect)
+        self._page_transition.setStartValue(0.0)
+        self._page_transition.setEndValue(1.0)
+        self._page_transition.start()
+
+    def _finish_page_transition(self) -> None:
+        if self._transition_widget is None:
+            return
+        self._transition_widget.setGraphicsEffect(None)
+        self._transition_widget = None
 
     def _create_overview_page(self) -> QWidget:
         page = QWidget()
@@ -103,6 +472,7 @@ class Dashboard(QMainWindow):
         layout.addSpacing(20)
 
         metrics = QGridLayout()
+        metrics.setObjectName("overviewMetricGrid")
         metrics.setSpacing(16)
         metric_names = (
             ("cpu", "CPU"),
@@ -110,6 +480,7 @@ class Dashboard(QMainWindow):
             ("storage", "Storage"),
             ("network", "Network"),
             ("gpu", "GPU"),
+            ("temperature", "Temperature"),
         )
         for index, (key, name) in enumerate(metric_names):
             metrics.addWidget(
@@ -117,6 +488,8 @@ class Dashboard(QMainWindow):
                 index // 3,
                 index % 3,
             )
+        for column in range(3):
+            metrics.setColumnStretch(column, 1)
         layout.addLayout(metrics)
         layout.addSpacing(20)
         layout.addWidget(self._create_status_card())
@@ -177,6 +550,13 @@ class Dashboard(QMainWindow):
                 100.0,
                 "%",
             ),
+            (
+                "temperature",
+                "Hottest detected temperature",
+                (GraphSeries("Temperature", "#d18b27"),),
+                120.0 if self._temperature_unit == "celsius" else 248.0,
+                unit_symbol(self._temperature_unit),
+            ),
         )
         graphs = QGridLayout()
         graphs.setSpacing(16)
@@ -199,14 +579,61 @@ class Dashboard(QMainWindow):
         layout.addLayout(graphs, 1)
         return page
 
+    def _create_temperature_page(
+        self,
+    ) -> tuple[QWidget, QLabel, SmoothScrollTable]:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(20, 20, 20, 16)
+        layout.setSpacing(0)
+
+        title = QLabel("Temperature sensors")
+        title.setObjectName("pageTitle")
+        subtitle = QLabel(
+            "All temperature readings exposed by your system hardware."
+        )
+        subtitle.setObjectName("pageSubtitle")
+        status = QLabel("Checking available sensors...")
+        status.setObjectName("pageSubtitle")
+        layout.addWidget(title)
+        layout.addSpacing(6)
+        layout.addWidget(subtitle)
+        layout.addSpacing(12)
+        layout.addWidget(status)
+        layout.addSpacing(12)
+
+        table = SmoothScrollTable(0, 3)
+        table.setObjectName("temperatureTable")
+        table.setHorizontalHeaderLabels(("Sensor", "Reading", "Temperature"))
+        table.setAlternatingRowColors(True)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.verticalHeader().setVisible(False)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        layout.addWidget(table, 1)
+        return page, status, table
+
     def _create_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
         header.setSpacing(12)
 
-        mark = QLabel("P")
+        mark = QLabel()
         mark.setObjectName("brandMark")
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
         mark.setFixedSize(40, 40)
+        if self._logo_pixmap.isNull():
+            mark.setText("P")
+        else:
+            mark.setPixmap(
+                self._logo_pixmap.scaled(
+                    mark.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
         header.addWidget(mark)
 
         brand = QVBoxLayout()
@@ -220,21 +647,22 @@ class Dashboard(QMainWindow):
         header.addLayout(brand)
         header.addStretch(1)
 
-        badge = QLabel("LOCAL MONITORING")
-        badge.setObjectName("previewBadge")
-        header.addWidget(badge)
-
         settings_button = QPushButton("Preferences")
         settings_button.setObjectName("settingsButton")
         settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
         settings_button.clicked.connect(self._open_settings)
+        export_button = QPushButton("Export statistics")
+        export_button.setObjectName("exportStatisticsButton")
+        export_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        export_button.clicked.connect(self._export_statistics)
+        header.addWidget(export_button)
         header.addWidget(settings_button)
         return header
 
     def _create_metric_card(self, key: str, name: str) -> QFrame:
         card = QFrame()
         card.setObjectName("metricCard")
-        card.setMinimumHeight(136)
+        card.setMinimumHeight(168)
         card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         content = QVBoxLayout(card)
@@ -244,8 +672,10 @@ class Dashboard(QMainWindow):
         heading = QLabel(name)
         heading.setObjectName("metricName")
         if key == "network":
-            initial_value = "Download: --"
+            initial_value = "↓ --"
         elif key == "gpu":
+            initial_value = "N/A"
+        elif key == "temperature":
             initial_value = "N/A"
         else:
             initial_value = "..."
@@ -253,12 +683,23 @@ class Dashboard(QMainWindow):
         value.setObjectName(
             "networkMetricValue" if key == "network" else "metricValue"
         )
+        value.setMinimumWidth(0)
+        value.setWordWrap(key == "network")
         if key == "gpu":
             state_text = self._gpu_monitor.model or "GPU model unavailable"
+        elif key == "temperature":
+            state_text = "Checking sensors..."
+        elif key == "network":
+            state_text = "↑ Waiting for sample"
         else:
             state_text = "Sampling..."
         state = QLabel(state_text)
         state.setObjectName("metricState")
+        state.setMinimumWidth(0)
+        state.setWordWrap(True)
+        if key == "network":
+            value.setToolTip("Download speed")
+            state.setToolTip("Upload speed")
         self._metric_values[key] = value
         self._metric_states[key] = state
 
@@ -269,6 +710,12 @@ class Dashboard(QMainWindow):
         content.addWidget(state)
         if key == "gpu":
             detail = QLabel("Checking GPU telemetry")
+            detail.setObjectName("metricDetail")
+            detail.setWordWrap(True)
+            self._metric_details[key] = detail
+            content.addWidget(detail)
+        elif key == "temperature":
+            detail = QLabel("Reading available hardware sensors")
             detail.setObjectName("metricDetail")
             detail.setWordWrap(True)
             self._metric_details[key] = detail
@@ -304,59 +751,102 @@ class Dashboard(QMainWindow):
         return card
 
     def _refresh_metrics(self) -> None:
-        try:
-            cpu_usage = get_cpu_usage()
+        if self._monitoring_paused:
+            return
+        if not self._metrics_loading:
+            self._metrics_loading = True
+            if not self._metrics_thread.isRunning():
+                self._metrics_thread.start()
+            self._metrics_refresh_requested.emit()
+        self._refresh_temperature_metric()
+
+    @Slot(object)
+    def _update_metrics(self, sample: _MetricsSample) -> None:
+        self._metrics_loading = False
+        if self._monitoring_paused:
+            return
+
+        if sample.cpu_usage is None:
+            self._set_unavailable("cpu")
+        else:
+            cpu_usage = sample.cpu_usage
             self._metric_values["cpu"].setText(f"{cpu_usage:.0f}%")
             self._metric_states["cpu"].setText(self._cpu_model)
             self._graphs["cpu"].add_sample((cpu_usage,))
-        except (OSError, psutil.Error):
-            logger.exception("Unable to collect CPU usage")
-            self._set_unavailable("cpu")
+            self._threshold_notifications.observe(
+                "cpu",
+                cpu_usage,
+                90.0,
+                "High CPU usage",
+                f"CPU usage is {cpu_usage:.1f}% (90% threshold).",
+            )
 
-        memory_usage = self._update_resource_metric("memory", get_memory_usage)
-        if memory_usage is not None:
-            self._graphs["memory"].add_sample((memory_usage.percent,))
-
-        storage_usage = self._update_resource_metric("storage", get_storage_usage)
-        if storage_usage is not None:
-            self._graphs["storage"].add_sample((storage_usage.percent,))
-
-        try:
-            rates = self._network_monitor.sample()
-        except (OSError, psutil.Error):
-            logger.exception("Unable to collect network usage")
-            self._set_unavailable("network")
+        if sample.memory_usage is None:
+            self._set_unavailable("memory")
         else:
-            if rates is None:
-                self._metric_values["network"].setText("Sampling...")
-                self._metric_states["network"].setText("Waiting for rate sample")
-            elif not isinstance(rates, NetworkRates):
-                raise TypeError("network collector returned an invalid result")
-            else:
-                self._metric_values["network"].setText(
-                    f"Download: {self._format_rate(rates.download_bytes_per_second)}"
+            memory_usage = sample.memory_usage
+            self._display_resource_metric("memory", memory_usage)
+            self._graphs["memory"].add_sample((memory_usage.percent,))
+            self._threshold_notifications.observe(
+                "memory",
+                memory_usage.percent,
+                90.0,
+                "High memory usage",
+                f"Memory usage is {memory_usage.percent:.1f}% (90% threshold).",
+            )
+
+        if sample.storage_usage is None:
+            self._set_unavailable("storage")
+        else:
+            storage_usage = sample.storage_usage
+            self._display_resource_metric("storage", storage_usage)
+            self._graphs["storage"].add_sample((storage_usage.percent,))
+            self._threshold_notifications.observe(
+                "storage",
+                storage_usage.percent,
+                90.0,
+                "High disk usage",
+                f"Disk usage is {storage_usage.percent:.1f}% (90% threshold).",
+            )
+
+        if sample.network_error is not None:
+            self._set_unavailable("network")
+        elif sample.network_rates is None:
+            self._metric_values["network"].setText("↓ --")
+            self._metric_states["network"].setText("↑ Waiting for sample")
+        else:
+            rates = sample.network_rates
+            self._metric_values["network"].setText(
+                f"↓ {self._format_rate(rates.download_bytes_per_second)}"
+            )
+            self._metric_states["network"].setText(
+                f"↑ {self._format_rate(rates.upload_bytes_per_second)}"
+            )
+            self._graphs["network"].add_sample(
+                (
+                    rates.download_bytes_per_second / 1024,
+                    rates.upload_bytes_per_second / 1024,
                 )
-                self._metric_states["network"].setText(
-                    f"Upload: {self._format_rate(rates.upload_bytes_per_second)}"
-                )
-                self._graphs["network"].add_sample(
-                    (
-                        rates.download_bytes_per_second / 1024,
-                        rates.upload_bytes_per_second / 1024,
-                    )
-                )
+            )
+
+    def _refresh_processes(self) -> None:
+        if not self._monitoring_paused:
+            self._process_page.refresh()
 
     def _update_gpu_sample(self, sample: GpuSample) -> None:
+        if self._monitoring_paused:
+            return
         self._metric_values["gpu"].setText(
             f"{sample.peak_engine_usage_percent:.0f}%"
         )
+        self._process_page.update_gpu_usage(
+            dict(sample.process_usage_percent_by_pid)
+        )
         if sample.shared_memory_used_bytes is None:
-            memory_status = "Shared RAM; dedicated VRAM unavailable"
+            memory_status = "Shared RAM · VRAM unavailable"
         else:
             memory_status = (
-                "Shared GPU RAM reported: "
-                f"{self._format_gib(sample.shared_memory_used_bytes)} GiB"
-                "; dedicated VRAM not applicable"
+                f"Shared RAM: {self._format_gib(sample.shared_memory_used_bytes)} GiB"
             )
         self._metric_details["gpu"].setText(memory_status)
         self._graphs["gpu"].add_sample((sample.peak_engine_usage_percent,))
@@ -364,27 +854,152 @@ class Dashboard(QMainWindow):
     def _update_gpu_status(self, status: str) -> None:
         self._metric_details["gpu"].setText(status)
 
-    def _update_resource_metric(
+    def _refresh_temperature_metric(self) -> None:
+        if self._monitoring_paused or self._temperature_loading:
+            return
+        self._temperature_loading = True
+        if not self._temperature_thread.isRunning():
+            self._temperature_thread.start()
+        self._temperature_refresh_requested.emit()
+
+    @Slot(tuple)
+    def _update_temperature_metric(
+        self,
+        readings: tuple[TemperatureReading, ...],
+    ) -> None:
+        self._temperature_loading = False
+        if self._monitoring_paused:
+            return
+        self._last_temperature_readings = readings
+        self._render_temperature_readings(readings, record_sample=True)
+
+    def _render_temperature_readings(
+        self,
+        readings: tuple[TemperatureReading, ...],
+        *,
+        record_sample: bool,
+    ) -> None:
+        self._update_temperature_table(readings)
+        if not readings:
+            self._metric_values["temperature"].setText("N/A")
+            self._metric_states["temperature"].setText("No sensors detected")
+            self._metric_details["temperature"].setText(
+                "No readable temperature sensors were found"
+            )
+            self._temperature_status.setText(
+                "No readable temperature sensors were found"
+            )
+            return
+
+        hottest = max(readings, key=lambda reading: reading.temperature_celsius)
+        displayed_temperature = from_celsius(
+            hottest.temperature_celsius,
+            self._temperature_unit,
+        )
+        symbol = unit_symbol(self._temperature_unit)
+        self._metric_values["temperature"].setText(
+            f"{displayed_temperature:.1f}{symbol}"
+        )
+        self._metric_states["temperature"].setText(
+            f"Hottest of {len(readings)} sensors"
+        )
+        self._metric_details["temperature"].setText(
+            f"{hottest.sensor_name} · {hottest.label}"
+        )
+        self._temperature_status.setText(
+            f"{len(readings)} temperature readings detected"
+        )
+        if record_sample:
+            self._graphs["temperature"].add_sample((displayed_temperature,))
+            displayed_threshold = from_celsius(
+                self._overheat_alert_threshold_c,
+                self._temperature_unit,
+            )
+            self._threshold_notifications.observe(
+                "temperature",
+                hottest.temperature_celsius,
+                self._overheat_alert_threshold_c,
+                "High temperature",
+                (
+                    f"{hottest.sensor_name} is {displayed_temperature:.1f}{symbol} "
+                    f"({displayed_threshold:.0f}{symbol} threshold)."
+                ),
+            )
+
+    def _set_temperature_unit(self, unit: TemperatureUnit) -> None:
+        if unit == self._temperature_unit:
+            return
+        if unit == "fahrenheit":
+            transform = celsius_to_fahrenheit
+            maximum = 248.0
+        else:
+            transform = fahrenheit_to_celsius
+            maximum = 120.0
+        self._graphs["temperature"].transform_samples(
+            transform,
+            maximum=maximum,
+            unit=unit_symbol(unit),
+        )
+        self._temperature_unit = unit
+        self._render_temperature_readings(
+            self._last_temperature_readings,
+            record_sample=False,
+        )
+
+    @Slot(str)
+    def _temperature_unavailable(self, message: str) -> None:
+        self._temperature_loading = False
+        self._last_temperature_readings = ()
+        self._metric_values["temperature"].setText("N/A")
+        self._metric_states["temperature"].setText("Unsupported")
+        self._metric_details["temperature"].setText(message)
+        self._temperature_status.setText(message)
+        self._temperature_table.setRowCount(0)
+
+    @Slot(str)
+    def _temperature_failed(self, message: str) -> None:
+        self._temperature_loading = False
+        self._last_temperature_readings = ()
+        logger.error("Unable to collect temperature readings: %s", message)
+        self._set_unavailable("temperature")
+        self._metric_details["temperature"].setText(
+            "Unable to read temperature sensors"
+        )
+        self._temperature_status.setText("Unable to read temperature sensors")
+        self._temperature_table.setRowCount(0)
+
+    def _update_temperature_table(
+        self,
+        readings: tuple[TemperatureReading, ...],
+    ) -> None:
+        self._temperature_table.setRowCount(len(readings))
+        for row, reading in enumerate(readings):
+            values = (
+                reading.sensor_name,
+                reading.label,
+                (
+                    f"{from_celsius(reading.temperature_celsius, self._temperature_unit):.1f}"
+                    f"{unit_symbol(self._temperature_unit)}"
+                ),
+            )
+            for column, value in enumerate(values):
+                item = self._temperature_table.item(row, column)
+                if item is None:
+                    item = QTableWidgetItem()
+                    self._temperature_table.setItem(row, column, item)
+                if item.text() != value:
+                    item.setText(value)
+
+    def _display_resource_metric(
         self,
         key: str,
-        collect: Callable[[], ResourceUsage],
-    ) -> ResourceUsage | None:
-        try:
-            usage = collect()
-        except (OSError, psutil.Error):
-            logger.exception("Unable to collect %s usage", key)
-            self._set_unavailable(key)
-            return None
-
-        if not isinstance(usage, ResourceUsage):
-            raise TypeError(f"{key} collector returned an invalid result")
-
+        usage: ResourceUsage,
+    ) -> None:
         self._metric_values[key].setText(f"{usage.percent:.0f}%")
         self._metric_states[key].setText(
             f"{self._format_gib(usage.used_bytes)} / "
             f"{self._format_gib(usage.total_bytes)} GiB"
         )
-        return usage
 
     def _set_unavailable(self, key: str) -> None:
         self._metric_values[key].setText("N/A")
@@ -404,24 +1019,176 @@ class Dashboard(QMainWindow):
             unit_index += 1
         return f"{rate:.1f} {units[unit_index]}"
 
+    def _export_statistics(self) -> None:
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export statistics",
+            "PulseMonitor-statistics.csv",
+            "CSV files (*.csv)",
+        )
+        if not file_path:
+            return
+
+        samples = tuple(
+            sample
+            for graph in self._graphs.values()
+            for sample in graph.export_samples()
+        )
+        if not samples:
+            QMessageBox.information(
+                self,
+                "No statistics available",
+                "Statistics will be available after the dashboard collects samples.",
+            )
+            return
+
+        try:
+            exported_count = export_statistics_csv(file_path, samples)
+        except OSError as error:
+            logger.exception("Unable to export statistics")
+            QMessageBox.critical(
+                self,
+                "Could not export statistics",
+                str(error),
+            )
+            return
+
+        QMessageBox.information(
+            self,
+            "Export complete",
+            f"Exported {exported_count} data points to {file_path}.",
+        )
+
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self._settings, self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._timer.setInterval(self._settings.refresh_interval_ms())
-            self._root_widget.setStyleSheet(
-                stylesheet_for(self._settings.theme())
+            self._process_timer.setInterval(
+                self._settings.process_refresh_interval_ms()
             )
+            self._process_page.set_alert_thresholds(
+                self._settings.process_cpu_alert_threshold_percent(),
+                self._settings.process_memory_alert_threshold_percent(),
+            )
+            self._overheat_alert_threshold_c = (
+                self._settings.overheating_alert_threshold_celsius()
+            )
+            self._set_temperature_unit(self._settings.temperature_unit())
+            theme = self._settings.theme()
+            self._root_widget.setStyleSheet(stylesheet_for(theme))
+            accent = theme_colors(theme).accent
+            self._menu_button.setIcon(_navigation_icon("menu", accent))
+            for button, icon_name in zip(
+                self._navigation_buttons,
+                self._navigation_icon_names,
+            ):
+                button.setIcon(_navigation_icon(icon_name, accent))
+
+    def _show_from_tray(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _toggle_monitoring(self) -> None:
+        self._monitoring_paused = not self._monitoring_paused
+        self._process_page.set_monitoring_enabled(not self._monitoring_paused)
+        if self._monitoring_paused:
+            self._timer.stop()
+            self._process_timer.stop()
+            self._gpu_monitor.stop()
+        else:
+            self._timer.start()
+            self._process_timer.start()
+            self._refresh_metrics()
+            self._refresh_processes()
+            self._gpu_monitor_started = True
+            self._gpu_monitor.start()
+        self._notification_service.set_monitoring_paused(
+            self._monitoring_paused
+        )
+
+    def _quit_from_tray(self) -> None:
+        self._quit_requested = True
+        self.close()
+        QApplication.quit()
 
     def showEvent(self, event: QShowEvent) -> None:
-        if not self._gpu_monitor_started:
+        if not self._gpu_monitor_started and not self._monitoring_paused:
             self._gpu_monitor_started = True
             self._gpu_monitor.start()
         super().showEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._notification_service.tray_available and not self._quit_requested:
+            self.hide()
+            event.ignore()
+            return
+
+        self._shutdown()
+        super().closeEvent(event)
+
+    def _shutdown(self) -> None:
+        if self._shutdown_complete:
+            return
+        self._shutdown_complete = True
+        self._timer.stop()
+        self._process_timer.stop()
+        if self._metrics_thread.isRunning():
+            self._metrics_thread.quit()
+            self._metrics_thread.wait()
+        if self._temperature_thread.isRunning():
+            self._temperature_thread.quit()
+            self._temperature_thread.wait()
+        self._process_page.shutdown()
         self._gpu_monitor.stop()
+        self._notification_service.hide()
         try:
             self._settings.set_window_geometry(self.saveGeometry())
         except OSError:
             logger.exception("Unable to save the dashboard window geometry")
-        super().closeEvent(event)
+
+
+def _navigation_icon(name: str, color: str) -> QIcon:
+    pixmap = QPixmap(24, 24)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    pen = QPen(
+        QColor(color),
+        2,
+        Qt.PenStyle.SolidLine,
+        Qt.PenCapStyle.RoundCap,
+        Qt.PenJoinStyle.RoundJoin,
+    )
+    painter.setPen(pen)
+
+    if name == "menu":
+        for y in (6, 12, 18):
+            painter.drawLine(4, y, 20, y)
+    elif name == "usage":
+        for x, height in ((4, 7), (10, 12), (16, 17)):
+            painter.drawRoundedRect(x, 20 - height, 4, height, 1, 1)
+    elif name == "graphs":
+        painter.drawLine(4, 4, 4, 20)
+        painter.drawLine(4, 20, 21, 20)
+        graph = QPainterPath()
+        graph.moveTo(6, 16)
+        graph.lineTo(10, 11)
+        graph.lineTo(14, 14)
+        graph.lineTo(19, 7)
+        painter.drawPath(graph)
+    elif name == "processes":
+        painter.drawRoundedRect(3, 4, 7, 6, 1, 1)
+        painter.drawRoundedRect(14, 4, 7, 6, 1, 1)
+        painter.drawRoundedRect(8, 15, 8, 6, 1, 1)
+        painter.drawLine(7, 10, 11, 15)
+        painter.drawLine(17, 10, 13, 15)
+    elif name == "temperature":
+        painter.drawRoundedRect(9, 3, 6, 14, 3, 3)
+        painter.drawEllipse(6, 13, 12, 12)
+        painter.drawLine(12, 6, 12, 18)
+
+    painter.end()
+    return QIcon(pixmap)

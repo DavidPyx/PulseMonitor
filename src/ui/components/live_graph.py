@@ -1,7 +1,9 @@
 """Reusable live line graph widgets."""
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Sequence
 
 from PySide6.QtCore import QPointF, QRectF, Qt
@@ -33,15 +35,43 @@ class _GraphCanvas(QWidget):
         self._history = tuple(
             deque[float](maxlen=max_samples) for _ in series
         )
+        self._timestamps: deque[datetime] = deque(maxlen=max_samples)
         self.setObjectName("graphCanvas")
         self.setMinimumHeight(124)
 
-    def add_sample(self, values: Sequence[float]) -> None:
+    def add_sample(
+        self,
+        values: Sequence[float],
+        sampled_at: datetime | None = None,
+    ) -> None:
         if len(values) != len(self._history):
             raise ValueError("A graph sample must have one value per series")
         for history, value in zip(self._history, values):
             history.append(float(value))
+        self._timestamps.append(sampled_at or datetime.now().astimezone())
         self.update()
+
+    def transform_samples(
+        self,
+        transform: Callable[[float], float],
+        maximum: float | None,
+        unit: str,
+    ) -> None:
+        for history in self._history:
+            transformed = tuple(transform(value) for value in history)
+            history.clear()
+            history.extend(transformed)
+        self._maximum = maximum
+        self._unit = unit
+        self.update()
+
+    @property
+    def samples(self) -> tuple[tuple[datetime, tuple[float, ...]], ...]:
+        histories = tuple(tuple(history) for history in self._history)
+        return tuple(
+            (timestamp, tuple(history[index] for history in histories))
+            for index, timestamp in enumerate(self._timestamps)
+        )
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -110,6 +140,9 @@ class LiveGraph(QFrame):
             raise ValueError("A live graph requires at least two samples")
 
         self.setObjectName("liveGraphCard")
+        self._title = title
+        self._series = series
+        self._unit = unit
         self._canvas = _GraphCanvas(series, max_samples, maximum, unit)
 
         layout = QVBoxLayout(self)
@@ -131,5 +164,37 @@ class LiveGraph(QFrame):
         legend.addStretch(1)
         layout.addLayout(legend)
 
-    def add_sample(self, values: Sequence[float]) -> None:
-        self._canvas.add_sample(values)
+    def add_sample(
+        self,
+        values: Sequence[float],
+        sampled_at: datetime | None = None,
+    ) -> None:
+        self._canvas.add_sample(values, sampled_at)
+
+    def transform_samples(
+        self,
+        transform: Callable[[float], float],
+        *,
+        maximum: float | None,
+        unit: str,
+    ) -> None:
+        self._unit = unit
+        self._canvas.transform_samples(transform, maximum, unit)
+
+    def export_samples(self) -> tuple[tuple[datetime, str, float, str], ...]:
+        """Return buffered samples as timestamp, metric, value, and unit rows."""
+        multiple_series = len(self._series) > 1
+        return tuple(
+            (
+                timestamp,
+                (
+                    f"{self._title} - {series.label}"
+                    if multiple_series
+                    else self._title
+                ),
+                value,
+                self._unit,
+            )
+            for timestamp, values in self._canvas.samples
+            for series, value in zip(self._series, values)
+        )

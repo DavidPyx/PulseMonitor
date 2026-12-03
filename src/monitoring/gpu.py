@@ -13,6 +13,7 @@ class GpuSample:
 
     peak_engine_usage_percent: float
     shared_memory_used_bytes: int | None
+    process_usage_percent_by_pid: tuple[tuple[int, float], ...] = ()
 
 
 class _GpuBackend(Protocol):

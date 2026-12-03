@@ -1,6 +1,7 @@
 """Linux Intel GPU model detection and optional telemetry."""
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -76,8 +77,10 @@ def parse_intel_gpu_sample(data: Any) -> GpuSample | None:
     if not busy_values:
         return None
 
-    shared_memory = _shared_memory_used(data.get("clients"))
-    return GpuSample(max(busy_values), shared_memory)
+    clients = data.get("clients")
+    shared_memory = _shared_memory_used(clients)
+    process_usage = _process_engine_usage(clients)
+    return GpuSample(max(busy_values), shared_memory, process_usage)
 
 
 def _number(value: Any) -> float | None:
@@ -115,6 +118,40 @@ def _shared_memory_used(clients: Any) -> int | None:
             continue
         found_memory = True
     return total if found_memory else None
+
+
+def _process_engine_usage(clients: Any) -> tuple[tuple[int, float], ...]:
+    if not isinstance(clients, dict):
+        return ()
+
+    usage_by_pid: dict[int, float] = {}
+    for client in clients.values():
+        if not isinstance(client, dict):
+            continue
+        try:
+            pid = int(client.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        if pid <= 0:
+            continue
+
+        engine_classes = client.get("engine-classes")
+        if not isinstance(engine_classes, dict):
+            continue
+        busy_values = [
+            busy
+            for engine in engine_classes.values()
+            if isinstance(engine, dict)
+            if (busy := _number(engine.get("busy"))) is not None
+            and math.isfinite(busy)
+        ]
+        if busy_values:
+            usage_by_pid[pid] = max(
+                usage_by_pid.get(pid, 0.0),
+                max(busy_values),
+            )
+
+    return tuple(sorted(usage_by_pid.items()))
 
 
 class IntelGpuTopMonitor(QObject):
