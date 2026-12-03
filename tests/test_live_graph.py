@@ -41,6 +41,27 @@ class LiveGraphTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             graph.add_sample((10.0,))
 
+    def test_graph_color_updates_refresh_series_and_legend(self) -> None:
+        graph = LiveGraph(
+            "CPU",
+            (GraphSeries("Usage", "#7367f0"),),
+        )
+
+        graph.set_series_colors(("#123ABC",))
+
+        self.assertEqual(graph._series[0].color, "#123ABC")
+        self.assertEqual(graph._canvas._series[0].color, "#123ABC")
+        self.assertEqual(graph._legend_labels[0].styleSheet(), "color: #123ABC;")
+
+    def test_graph_rejects_color_updates_with_wrong_series_count(self) -> None:
+        graph = LiveGraph(
+            "CPU",
+            (GraphSeries("Usage", "#7367f0"),),
+        )
+
+        with self.assertRaises(ValueError):
+            graph.set_series_colors(("#123ABC", "#abcdef"))
+
 
 if __name__ == "__main__":
     unittest.main()

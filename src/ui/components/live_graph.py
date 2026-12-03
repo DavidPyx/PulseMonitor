@@ -65,6 +65,12 @@ class _GraphCanvas(QWidget):
         self._unit = unit
         self.update()
 
+    def set_series(self, series: tuple[GraphSeries, ...]) -> None:
+        if len(series) != len(self._history):
+            raise ValueError("A graph must keep the same number of series")
+        self._series = series
+        self.update()
+
     @property
     def samples(self) -> tuple[tuple[datetime, tuple[float, ...]], ...]:
         histories = tuple(tuple(history) for history in self._history)
@@ -144,6 +150,7 @@ class LiveGraph(QFrame):
         self._series = series
         self._unit = unit
         self._canvas = _GraphCanvas(series, max_samples, maximum, unit)
+        self._legend_labels: list[QLabel] = []
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 12)
@@ -161,6 +168,7 @@ class LiveGraph(QFrame):
             label.setObjectName("graphLegend")
             label.setStyleSheet(f"color: {item.color};")
             legend.addWidget(label)
+            self._legend_labels.append(label)
         legend.addStretch(1)
         layout.addLayout(legend)
 
@@ -180,6 +188,17 @@ class LiveGraph(QFrame):
     ) -> None:
         self._unit = unit
         self._canvas.transform_samples(transform, maximum, unit)
+
+    def set_series_colors(self, colors: Sequence[str]) -> None:
+        if len(colors) != len(self._series):
+            raise ValueError("A graph must receive one color per series")
+        self._series = tuple(
+            GraphSeries(series.label, color)
+            for series, color in zip(self._series, colors)
+        )
+        self._canvas.set_series(self._series)
+        for label, series in zip(self._legend_labels, self._series):
+            label.setStyleSheet(f"color: {series.color};")
 
     def export_samples(self) -> tuple[tuple[datetime, str, float, str], ...]:
         """Return buffered samples as timestamp, metric, value, and unit rows."""

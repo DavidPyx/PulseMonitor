@@ -31,29 +31,29 @@ class ProcessManagerPageTests(unittest.TestCase):
         self._refresh(page)
         page._table.selectRow(0)
 
-        self.assertEqual(page._table.rowCount(), 1)
-        self.assertEqual(page._table.item(0, 1).text(), "example")
-        self.assertEqual(page._table.item(0, 2).text(), "13.5%")
-        self.assertEqual(page._table.item(0, 3).text(), "0.0 MiB")
+        self.assertEqual(page._table.model().rowCount(), 1)
+        self.assertEqual(self._cell_text(page, 0, 1), "example")
+        self.assertEqual(self._cell_text(page, 0, 2), "13.5%")
+        self.assertEqual(self._cell_text(page, 0, 3), "0.0 MiB")
         self.assertTrue(page._stop_button.isEnabled())
 
-    def test_refresh_reuses_cells_and_updates_changed_values(self) -> None:
+    def test_refresh_updates_process_values(self) -> None:
         monitor = Mock()
         monitor.sample.return_value = (
             ProcessSnapshot(1234, "example", 13.5, 2 * 1024**2, 42.0),
         )
         page = self._create_page(monitor, Mock())
         self._refresh(page)
-        name_item = page._table.item(0, 1)
+        page._table.selectRow(0)
 
         monitor.sample.return_value = (
             ProcessSnapshot(1234, "example", 18.0, 3 * 1024**2, 42.0),
         )
         self._refresh(page)
 
-        self.assertIs(page._table.item(0, 1), name_item)
-        self.assertEqual(page._table.item(0, 2).text(), "18.0%")
-        self.assertEqual(page._table.item(0, 3).text(), "3.0 MiB")
+        self.assertEqual(self._cell_text(page, 0, 2), "18.0%")
+        self.assertEqual(self._cell_text(page, 0, 3), "3.0 MiB")
+        self.assertEqual(page._selected_snapshot().pid, 1234)
 
     def test_processes_sort_by_cpu_memory_and_gpu_usage(self) -> None:
         monitor = Mock()
@@ -69,14 +69,22 @@ class ProcessManagerPageTests(unittest.TestCase):
         self.app.processEvents()
 
         self.assertEqual(self._visible_pids(page), [1, 3, 2])
+        page._table.selectRow(0)
         page._sort_by.setCurrentIndex(page._sort_by.findData("memory"))
         self.assertEqual(self._visible_pids(page), [2, 3, 1])
+        self.assertEqual(page._selected_snapshot().pid, 1)
 
         page.update_gpu_usage({1: 45.0, 2: 90.0, 3: 20.0})
         page._sort_by.setCurrentIndex(page._sort_by.findData("gpu"))
 
         self.assertEqual(self._visible_pids(page), [2, 1, 3])
-        self.assertEqual(page._table.item(0, 4).text(), "90.0%")
+        self.assertEqual(self._cell_text(page, 0, 4), "90.0%")
+        self.assertEqual(page._selected_snapshot().pid, 1)
+
+        page.update_gpu_usage({1: 99.0, 2: 10.0, 3: 20.0})
+
+        self.assertEqual(self._visible_pids(page), [1, 3, 2])
+        self.assertEqual(page._selected_snapshot().pid, 1)
 
     def test_gpu_sort_reports_when_telemetry_is_unavailable(self) -> None:
         monitor = Mock()
@@ -88,8 +96,12 @@ class ProcessManagerPageTests(unittest.TestCase):
 
         page._sort_by.setCurrentIndex(page._sort_by.findData("gpu"))
 
-        self.assertEqual(page._table.item(0, 4).text(), "N/A")
+        self.assertEqual(self._cell_text(page, 0, 4), "N/A")
         self.assertIn("GPU telemetry unavailable", page._status.text())
+
+        page.update_gpu_usage({1234: 14.0})
+
+        self.assertNotIn("GPU telemetry unavailable", page._status.text())
 
     def test_process_threshold_notifications_rearm_after_process_exits(self) -> None:
         monitor = Mock()
@@ -245,14 +257,17 @@ class ProcessManagerPageTests(unittest.TestCase):
 
     def _visible_pids(self, page: ProcessManagerPage) -> list[int]:
         pids = []
-        for row in range(page._table.rowCount()):
-            pid_item = page._table.item(row, 0)
-            self.assertIsNotNone(pid_item)
-            if pid_item is not None:
-                pid = pid_item.data(Qt.ItemDataRole.UserRole)
-                self.assertIsInstance(pid, int)
+        model = page._table.model()
+        for row in range(model.rowCount()):
+            pid = model.index(row, 0).data(Qt.ItemDataRole.UserRole)
+            self.assertIsInstance(pid, int)
+            if isinstance(pid, int):
                 pids.append(pid)
         return pids
+
+    @staticmethod
+    def _cell_text(page: ProcessManagerPage, row: int, column: int) -> str:
+        return page._table.model().index(row, column).data(Qt.ItemDataRole.DisplayRole)
 
 
 if __name__ == "__main__":

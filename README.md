@@ -4,7 +4,16 @@ PulseMonitor is a cross-platform desktop system monitor built with Python and
 PySide6. Linux is the primary development platform, with Windows 10/11 support
 planned.
 
-Current version: **v2.0**
+Current version: **v2.1**
+
+## v2.1 highlights
+
+- Added categorized preferences, custom interface and graph colors, and
+  per-user Linux autostart.
+- Added system uptime and improved process-list responsiveness with a
+  virtualized table.
+- Refined the Liquid Glass dashboard and preferences, including segmented
+  category navigation.
 
 ## Project status
 
@@ -32,11 +41,13 @@ monitoring is currently supported on Linux. Temperature readings, graphs,
 exports, and alert thresholds can be displayed in Celsius or Fahrenheit; Celsius
 is used internally for sensor data and threshold comparisons. The dashboard exports up to 60
 recent samples per live graph as timestamped CSV rows. Startup application
-management remains planned. A local preferences dialog saves metric and
-process-list refresh intervals, notification thresholds, theme, and window
-geometry using the platform settings store. Dark, light, ocean, forest, sunset,
-and Liquid Glass themes are selectable in Preferences and saved locally.
-Basic monitoring does not require an account or internet connection.
+management is available for the current Linux user. The dashboard also displays
+system uptime. Preferences are organized into General, Notifications,
+Appearance, and Startup categories. They save metric and process-list refresh
+intervals, notification thresholds, theme, custom interface and graph colors,
+and window geometry locally. Dark, light, ocean, forest, sunset, Liquid Glass,
+and Custom themes are available. Basic monitoring does not require an account
+or internet connection.
 
 ## Architecture
 
@@ -46,7 +57,7 @@ src/
 ├── ui/
 │   ├── dashboard.py        # Live local system dashboard
 │   ├── settings.py         # Preferences dialog
-│   ├── process_manager.py  # Local process list and stop confirmation
+│   ├── process_manager.py  # Virtualized process table and stop confirmation
 │   ├── theme.py            # Shared palettes and widget styles
 │   └── components/
 │       ├── live_graph.py   # Reusable rolling line graphs
@@ -62,10 +73,12 @@ src/
 │   ├── storage.py
 │   ├── temperature.py
 │   ├── usage.py            # Shared metric data type
+│   ├── uptime.py           # System uptime
 │   └── platforms/          # OS-specific CPU/GPU/temperature/process backends
 ├── account/                # Future authentication and profile logic
 ├── services/
 │   ├── notifications.py    # Tray menu, desktop, and threshold notifications
+│   ├── autostart.py        # Linux per-user startup entry
 │   ├── statistics_export.py # CSV export of recent graph samples
 │   └── settings.py         # Persistent local preferences
 └── core/
@@ -78,6 +91,8 @@ UI, monitoring, account logic, and cloud services are kept in separate
 packages. Platform-specific collection and packaging code can be introduced
 without coupling it to the UI. Account and cloud features will be added only
 after the local application foundation is established.
+Custom colors and startup configuration are device-local; autostart is currently
+supported on Linux only.
 
 ## Dependencies
 

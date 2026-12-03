@@ -6,6 +6,7 @@ from pathlib import Path
 
 import psutil
 from PySide6.QtCore import (
+    QByteArray,
     QEasingCurve,
     QObject,
     QPropertyAnimation,
@@ -70,6 +71,7 @@ from src.monitoring.temperature import (
     TemperatureReading,
     get_temperature_readings,
 )
+from src.monitoring.uptime import format_system_uptime, get_system_uptime_seconds
 from src.monitoring.usage import ResourceUsage
 from src.services.notifications import (
     DesktopNotificationService,
@@ -83,6 +85,15 @@ from src.ui.theme import stylesheet_for, theme_colors
 
 logger = logging.getLogger(__name__)
 
+_GRAPH_COLOR_SETTINGS = {
+    "cpu": ("graph_cpu",),
+    "memory": ("graph_memory",),
+    "storage": ("graph_storage",),
+    "network": ("graph_download", "graph_upload"),
+    "gpu": ("graph_gpu",),
+    "temperature": ("graph_temperature",),
+}
+
 
 @dataclass(frozen=True)
 class _MetricsSample:
@@ -91,6 +102,7 @@ class _MetricsSample:
     storage_usage: ResourceUsage | None
     network_rates: NetworkRates | None
     network_error: str | None
+    uptime_seconds: float | None = None
 
 
 class _MetricsLoadWorker(QObject):
@@ -148,6 +160,12 @@ class _MetricsLoadWorker(QObject):
             logger.error(network_error)
             network_rates = None
 
+        uptime_seconds: float | None = None
+        try:
+            uptime_seconds = get_system_uptime_seconds()
+        except (OSError, psutil.Error, ValueError):
+            logger.exception("Unable to collect system uptime")
+
         self.finished.emit(
             _MetricsSample(
                 cpu_usage,
@@ -155,6 +173,7 @@ class _MetricsLoadWorker(QObject):
                 storage_usage,
                 network_rates,
                 network_error,
+                uptime_seconds,
             )
         )
 
@@ -257,6 +276,7 @@ class Dashboard(QMainWindow):
         self._metric_states: dict[str, QLabel] = {}
         self._metric_details: dict[str, QLabel] = {}
         self._graphs: dict[str, LiveGraph] = {}
+        self._graph_default_series: dict[str, tuple[GraphSeries, ...]] = {}
         try:
             self._cpu_model = get_cpu_model() or "Processor model unavailable"
         except OSError:
@@ -269,8 +289,16 @@ class Dashboard(QMainWindow):
         root.setObjectName("dashboardRoot")
         self._root_widget = root
         selected_theme = self._settings.theme()
-        root.setStyleSheet(stylesheet_for(selected_theme))
-        navigation_accent = theme_colors(selected_theme).accent
+        selected_custom_colors = (
+            self._settings.custom_theme_colors()
+            if selected_theme == "custom"
+            else None
+        )
+        root.setStyleSheet(stylesheet_for(selected_theme, selected_custom_colors))
+        navigation_accent = theme_colors(
+            selected_theme,
+            selected_custom_colors,
+        ).accent
 
         layout = QVBoxLayout(root)
         layout.setContentsMargins(40, 24, 40, 28)
@@ -373,6 +401,10 @@ class Dashboard(QMainWindow):
         geometry = self._settings.window_geometry()
         if geometry is not None and not self.restoreGeometry(geometry):
             logger.warning("Unable to restore saved window geometry")
+            try:
+                self._settings.set_window_geometry(QByteArray())
+            except OSError:
+                logger.exception("Unable to clear invalid saved window geometry")
 
         self._timer = QTimer(self)
         self._timer.setInterval(self._settings.refresh_interval_ms())
@@ -558,14 +590,20 @@ class Dashboard(QMainWindow):
                 unit_symbol(self._temperature_unit),
             ),
         )
+        custom_colors = (
+            self._settings.custom_theme_colors()
+            if self._settings.theme() == "custom"
+            else None
+        )
         graphs = QGridLayout()
         graphs.setSpacing(16)
         for index, (key, title_text, series, maximum, unit) in enumerate(
             graph_definitions
         ):
+            self._graph_default_series[key] = series
             graph = LiveGraph(
                 title_text,
-                series,
+                self._series_for_theme(key, series, custom_colors),
                 maximum=maximum,
                 unit=unit,
             )
@@ -578,6 +616,22 @@ class Dashboard(QMainWindow):
         graphs.setColumnStretch(2, 1)
         layout.addLayout(graphs, 1)
         return page
+
+    @staticmethod
+    def _series_for_theme(
+        key: str,
+        series: tuple[GraphSeries, ...],
+        custom_colors: dict[str, str] | None,
+    ) -> tuple[GraphSeries, ...]:
+        if custom_colors is None:
+            return series
+        color_keys = _GRAPH_COLOR_SETTINGS[key]
+        if len(color_keys) != len(series):
+            raise ValueError(f"Invalid graph color configuration for {key}")
+        return tuple(
+            GraphSeries(item.label, custom_colors[color_key])
+            for item, color_key in zip(series, color_keys, strict=True)
+        )
 
     def _create_temperature_page(
         self,
@@ -662,7 +716,7 @@ class Dashboard(QMainWindow):
     def _create_metric_card(self, key: str, name: str) -> QFrame:
         card = QFrame()
         card.setObjectName("metricCard")
-        card.setMinimumHeight(168)
+        card.setMinimumHeight(176)
         card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         content = QVBoxLayout(card)
@@ -671,6 +725,7 @@ class Dashboard(QMainWindow):
 
         heading = QLabel(name)
         heading.setObjectName("metricName")
+        heading.setProperty("metricKey", key)
         if key == "network":
             initial_value = "↓ --"
         elif key == "gpu":
@@ -683,6 +738,7 @@ class Dashboard(QMainWindow):
         value.setObjectName(
             "networkMetricValue" if key == "network" else "metricValue"
         )
+        value.setProperty("metricKey", key)
         value.setMinimumWidth(0)
         value.setWordWrap(key == "network")
         if key == "gpu":
@@ -695,8 +751,12 @@ class Dashboard(QMainWindow):
             state_text = "Sampling..."
         state = QLabel(state_text)
         state.setObjectName("metricState")
+        state.setProperty("metricKey", key)
         state.setMinimumWidth(0)
         state.setWordWrap(True)
+        if key == "cpu":
+            state.setMinimumHeight(34)
+            state.setToolTip(self._cpu_model)
         if key == "network":
             value.setToolTip("Download speed")
             state.setToolTip("Upload speed")
@@ -722,8 +782,7 @@ class Dashboard(QMainWindow):
             content.addWidget(detail)
         return card
 
-    @staticmethod
-    def _create_status_card() -> QFrame:
+    def _create_status_card(self) -> QFrame:
         card = QFrame()
         card.setObjectName("statusCard")
         content = QHBoxLayout(card)
@@ -748,6 +807,21 @@ class Dashboard(QMainWindow):
         message.addWidget(title)
         message.addWidget(description)
         content.addLayout(message, 1)
+
+        divider = QFrame()
+        divider.setObjectName("statusDivider")
+        divider.setFrameShape(QFrame.Shape.VLine)
+        content.addWidget(divider)
+
+        uptime = QVBoxLayout()
+        uptime.setSpacing(4)
+        uptime_label = QLabel("SYSTEM UPTIME")
+        uptime_label.setObjectName("uptimeLabel")
+        self._system_uptime_value = QLabel("Measuring…")
+        self._system_uptime_value.setObjectName("uptimeValue")
+        uptime.addWidget(uptime_label)
+        uptime.addWidget(self._system_uptime_value)
+        content.addLayout(uptime)
         return card
 
     def _refresh_metrics(self) -> None:
@@ -765,6 +839,12 @@ class Dashboard(QMainWindow):
         self._metrics_loading = False
         if self._monitoring_paused:
             return
+
+        self._system_uptime_value.setText(
+            "Unavailable"
+            if sample.uptime_seconds is None
+            else format_system_uptime(sample.uptime_seconds)
+        )
 
         if sample.cpu_usage is None:
             self._set_unavailable("cpu")
@@ -1075,14 +1155,29 @@ class Dashboard(QMainWindow):
             )
             self._set_temperature_unit(self._settings.temperature_unit())
             theme = self._settings.theme()
-            self._root_widget.setStyleSheet(stylesheet_for(theme))
-            accent = theme_colors(theme).accent
+            custom_colors = (
+                self._settings.custom_theme_colors()
+                if theme == "custom"
+                else None
+            )
+            self._root_widget.setStyleSheet(stylesheet_for(theme, custom_colors))
+            accent = theme_colors(theme, custom_colors).accent
             self._menu_button.setIcon(_navigation_icon("menu", accent))
             for button, icon_name in zip(
                 self._navigation_buttons,
                 self._navigation_icon_names,
             ):
                 button.setIcon(_navigation_icon(icon_name, accent))
+            for key, graph in self._graphs.items():
+                default_series = self._graph_default_series[key]
+                themed_series = self._series_for_theme(
+                    key,
+                    default_series,
+                    custom_colors,
+                )
+                graph.set_series_colors(
+                    tuple(series.color for series in themed_series)
+                )
 
     def _show_from_tray(self) -> None:
         if self.isMinimized():

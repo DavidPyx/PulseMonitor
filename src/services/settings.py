@@ -1,5 +1,7 @@
 """Persistent, user-local application preferences."""
 
+import re
+from collections.abc import Mapping
 from typing import Literal
 
 from PySide6.QtCore import QByteArray, QSettings
@@ -13,7 +15,22 @@ ThemeName = Literal[
     "forest",
     "sunset",
     "liquid_glass",
+    "custom",
 ]
+
+CUSTOM_THEME_COLOR_DEFAULTS: dict[str, str] = {
+    "background": "#0b1020",
+    "surface": "#111a2b",
+    "text": "#f4f6ff",
+    "accent": "#9bc5ff",
+    "graph_cpu": "#8d9cff",
+    "graph_memory": "#20a39e",
+    "graph_storage": "#d18b27",
+    "graph_download": "#20a36a",
+    "graph_upload": "#d65b7b",
+    "graph_gpu": "#e36a4e",
+    "graph_temperature": "#d18b27",
+}
 
 
 class SettingsService:
@@ -26,6 +43,7 @@ class SettingsService:
         "forest",
         "sunset",
         "liquid_glass",
+        "custom",
     )
     REFRESH_INTERVALS_MS = (1000, 2000, 5000)
     DEFAULT_REFRESH_INTERVAL_MS = 1000
@@ -132,6 +150,18 @@ class SettingsService:
         self._settings.setValue("appearance/theme", theme)
         self._sync()
 
+    def custom_theme_colors(self) -> dict[str, str]:
+        colors: dict[str, str] = {}
+        for key, default in CUSTOM_THEME_COLOR_DEFAULTS.items():
+            value = self._settings.value(
+                f"appearance/custom_colors/{key}",
+                default,
+                type=str,
+            )
+            self._validate_color(value, key, stored=True)
+            colors[key] = value
+        return colors
+
     def set_preferences(
         self,
         interval: int,
@@ -141,6 +171,7 @@ class SettingsService:
         process_memory_threshold: int,
         overheating_threshold: float,
         temperature_unit: TemperatureUnit = DEFAULT_TEMPERATURE_UNIT,
+        custom_theme_colors: Mapping[str, str] | None = None,
     ) -> None:
         if interval not in self.REFRESH_INTERVALS_MS:
             raise ValueError(f"Unsupported refresh interval: {interval}")
@@ -165,6 +196,13 @@ class SettingsService:
             raise ValueError(f"Unsupported temperature unit: {temperature_unit}")
         if theme not in self.SUPPORTED_THEMES:
             raise ValueError(f"Unsupported theme: {theme}")
+        validated_colors: dict[str, str] = {}
+        if custom_theme_colors is not None:
+            for key, value in custom_theme_colors.items():
+                if key not in CUSTOM_THEME_COLOR_DEFAULTS:
+                    raise ValueError(f"Unsupported custom theme color: {key}")
+                self._validate_color(value, key)
+                validated_colors[key] = value
         self._settings.setValue("monitoring/refresh_interval_ms", interval)
         self._settings.setValue("monitoring/process_refresh_interval_ms", process_interval)
         self._settings.setValue(
@@ -181,6 +219,8 @@ class SettingsService:
         )
         self._settings.setValue("monitoring/temperature_unit", temperature_unit)
         self._settings.setValue("appearance/theme", theme)
+        for key, value in validated_colors.items():
+            self._settings.setValue(f"appearance/custom_colors/{key}", value)
         self._sync()
 
     def window_geometry(self) -> QByteArray | None:
@@ -215,6 +255,12 @@ class SettingsService:
         if not allowed_range[0] <= threshold <= allowed_range[1]:
             prefix = "Unsupported stored" if stored else "Unsupported"
             raise ValueError(f"{prefix} {label}: {threshold}")
+
+    @staticmethod
+    def _validate_color(value: str, name: str, *, stored: bool = False) -> None:
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", value):
+            prefix = "Invalid stored" if stored else "Invalid"
+            raise ValueError(f"{prefix} custom theme color {name}: {value}")
 
     def _sync(self) -> None:
         self._settings.sync()

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QAbstractAnimation, QThread, QTimer, Qt
+from PySide6.QtCore import QByteArray, QAbstractAnimation, QThread, QTimer, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -59,6 +59,7 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(
             all(not button.text() for button in dashboard._navigation_buttons)
         )
+
         self.assertTrue(dashboard._navigation_buttons[0].isChecked())
         self.assertTrue(
             all(button.width() == 44 for button in dashboard._navigation_buttons)
@@ -111,6 +112,32 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(
             all(button.width() == 44 for button in dashboard._navigation_buttons)
         )
+
+    def test_invalid_saved_geometry_is_replaced(self) -> None:
+        with (
+            patch(
+                "src.ui.dashboard.SettingsService.window_geometry",
+                return_value=QByteArray(b"invalid geometry"),
+            ),
+            patch(
+                "src.ui.dashboard.SettingsService.set_window_geometry"
+            ) as save_geometry,
+            patch.object(Dashboard, "restoreGeometry", return_value=False),
+        ):
+            dashboard = self._create_dashboard()
+            save_geometry.assert_called_once()
+            self.assertTrue(save_geometry.call_args.args[0].isEmpty())
+            dashboard._shutdown()
+
+    def test_dashboard_displays_system_uptime(self) -> None:
+        with patch(
+            "src.ui.dashboard.get_system_uptime_seconds",
+            return_value=90_061,
+        ):
+            dashboard = self._create_dashboard()
+            self._wait_for_metrics_refresh(dashboard)
+
+        self.assertEqual(dashboard._system_uptime_value.text(), "1d 1h 1m")
 
     def test_temperature_card_reports_when_no_sensors_are_available(self) -> None:
         with patch("src.ui.dashboard.get_temperature_readings", return_value=()):

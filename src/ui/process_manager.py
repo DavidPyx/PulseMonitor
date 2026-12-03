@@ -4,7 +4,15 @@ import logging
 import os
 from collections.abc import Callable
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QObject,
+    QThread,
+    Qt,
+    Signal,
+    Slot,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -13,7 +21,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -25,9 +32,160 @@ from src.monitoring.processes import (
     ProcessSnapshot,
 )
 from src.services.notifications import ThresholdNotificationMonitor
-from src.ui.components.smooth_scroll_table import SmoothScrollTable
+from src.ui.components.smooth_scroll_table import SmoothScrollTableView
 
 logger = logging.getLogger(__name__)
+
+_PROCESS_COLUMNS = ("PID", "Process", "CPU", "Memory", "GPU")
+_PROCESS_SORT_COLUMNS = {"cpu": 2, "memory": 3, "gpu": 4}
+
+
+class _ProcessTableModel(QAbstractTableModel):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._processes: tuple[ProcessSnapshot, ...] = ()
+        self._gpu_usage_by_pid: dict[int, float] = {}
+        self._gpu_usage_available = False
+        self._sort_column = 2
+        self._sort_order = Qt.SortOrder.DescendingOrder
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self._processes)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(_PROCESS_COLUMNS)
+
+    def data(
+        self,
+        index: QModelIndex,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> str | int | float | None:
+        if not index.isValid():
+            return None
+        process = self._processes[index.row()]
+        column = index.column()
+        if role == Qt.ItemDataRole.UserRole:
+            return process.pid
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        if column == 0:
+            return str(process.pid)
+        if column == 1:
+            return process.name
+        if column == 2:
+            return (
+                f"{process.cpu_percent:.1f}%"
+                if process.cpu_percent is not None
+                else "N/A"
+            )
+        if column == 3:
+            return self._format_memory(process.memory_bytes)
+        if not self._gpu_usage_available:
+            return "N/A"
+        return f"{self._gpu_usage_by_pid.get(process.pid, 0.0):.1f}%"
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ) -> str | None:
+        if (
+            orientation == Qt.Orientation.Horizontal
+            and role == Qt.ItemDataRole.DisplayRole
+            and 0 <= section < len(_PROCESS_COLUMNS)
+        ):
+            return _PROCESS_COLUMNS[section]
+        if (
+            orientation == Qt.Orientation.Horizontal
+            and section == 4
+            and role == Qt.ItemDataRole.ToolTipRole
+        ):
+            return "Per-process GPU usage requires supported Intel GPU telemetry."
+        return None
+
+    def set_processes(self, processes: tuple[ProcessSnapshot, ...]) -> None:
+        self.beginResetModel()
+        self._processes = tuple(
+            sorted(
+                processes,
+                key=lambda process: self._sort_key(
+                    process,
+                    self._sort_column,
+                    self._sort_order,
+                ),
+            )
+        )
+        self.endResetModel()
+
+    def set_gpu_usage(self, usage_by_pid: dict[int, float]) -> None:
+        self._gpu_usage_by_pid = usage_by_pid
+        self._gpu_usage_available = True
+        if self._sort_column == 4:
+            self.sort(self._sort_column, self._sort_order)
+        elif self._processes:
+            self.dataChanged.emit(
+                self.index(0, 4),
+                self.index(len(self._processes) - 1, 4),
+                [Qt.ItemDataRole.DisplayRole],
+            )
+
+    @property
+    def gpu_usage_available(self) -> bool:
+        return self._gpu_usage_available
+
+    @property
+    def sort_column(self) -> int:
+        return self._sort_column
+
+    def snapshot_at(self, row: int) -> ProcessSnapshot | None:
+        if 0 <= row < len(self._processes):
+            return self._processes[row]
+        return None
+
+    def sort(
+        self,
+        column: int,
+        order: Qt.SortOrder = Qt.SortOrder.AscendingOrder,
+    ) -> None:
+        if column not in _PROCESS_SORT_COLUMNS.values():
+            return
+        self.beginResetModel()
+        self._sort_column = column
+        self._sort_order = order
+        self._processes = tuple(
+            sorted(
+                self._processes,
+                key=lambda process: self._sort_key(process, column, order),
+            )
+        )
+        self.endResetModel()
+
+    def _sort_key(
+        self,
+        process: ProcessSnapshot,
+        column: int,
+        order: Qt.SortOrder,
+    ) -> tuple[bool, float, int]:
+        if column == 2:
+            value = process.cpu_percent
+        elif column == 3:
+            value = process.memory_bytes
+        elif self._gpu_usage_available:
+            value = self._gpu_usage_by_pid.get(process.pid)
+        else:
+            value = None
+
+        if value is None:
+            return True, 0.0, process.pid
+        direction = -1.0 if order == Qt.SortOrder.DescendingOrder else 1.0
+        return False, direction * float(value), process.pid
+
+    @staticmethod
+    def _format_memory(memory_bytes: int | None) -> str:
+        if memory_bytes is None:
+            return "N/A"
+        return f"{memory_bytes / (1024 * 1024):.1f} MiB"
 
 
 class _ProcessLoadWorker(QObject):
@@ -63,10 +221,7 @@ class ProcessManagerPage(QWidget):
         super().__init__()
         self._monitor = monitor
         self._notify = notify
-        self._snapshots: dict[int, ProcessSnapshot] = {}
         self._processes: tuple[ProcessSnapshot, ...] = ()
-        self._gpu_usage_by_pid: dict[int, float] = {}
-        self._gpu_usage_available = False
         self._process_cpu_alert_threshold = process_cpu_alert_threshold
         self._process_memory_alert_threshold = process_memory_alert_threshold
         self._monitoring_enabled = True
@@ -124,26 +279,25 @@ class ProcessManagerPage(QWidget):
         layout.addLayout(sort_controls)
         layout.addSpacing(8)
 
-        self._table = SmoothScrollTable(0, 5)
+        self._process_model = _ProcessTableModel(self)
+        self._table = SmoothScrollTableView(self)
         self._table.setObjectName("processTable")
-        self._table.setHorizontalHeaderLabels(
-            ("PID", "Process", "CPU", "Memory", "GPU")
-        )
-        self._table.horizontalHeaderItem(4).setToolTip(
-            "Per-process GPU usage requires supported Intel GPU telemetry."
-        )
+        self._table.setModel(self._process_model)
         self._table.setAlternatingRowColors(True)
         self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._table.verticalHeader().setVisible(False)
         header = self._table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(0, 72)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self._table.itemSelectionChanged.connect(self._update_stop_button)
+        for column, width in ((2, 74), (3, 104), (4, 68)):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            header.resizeSection(column, width)
+        self._table.selectionModel().selectionChanged.connect(
+            self._update_stop_button
+        )
         layout.addWidget(self._table, 1)
 
         footer = QHBoxLayout()
@@ -201,69 +355,48 @@ class ProcessManagerPage(QWidget):
         selected_key = (
             (selected.pid, selected.create_time) if selected is not None else None
         )
-        self._gpu_usage_by_pid = usage_by_pid
-        self._gpu_usage_available = True
-        if not self.isVisible():
-            return
-        if self._sort_by.currentData() == "gpu":
-            self._render_processes(selected_key)
-            return
-
-        for row in range(self._table.rowCount()):
-            pid_item = self._table.item(row, 0)
-            if pid_item is None:
-                continue
-            pid = pid_item.data(Qt.ItemDataRole.UserRole)
-            if isinstance(pid, int):
-                snapshot = self._snapshots.get(pid)
-                if snapshot is not None:
-                    self._table_item(row, 4, self._gpu_usage_text(snapshot))
+        scroll_position = self._table.verticalScrollBar().value()
+        self._process_model.set_gpu_usage(usage_by_pid)
+        if selected_key is not None and self._process_model.sort_column == 4:
+            self._restore_selection(selected_key)
+            self._table.verticalScrollBar().setValue(scroll_position)
+        self._update_status()
 
     def _render_processes(
         self,
         selected_key: tuple[int, float | None] | None = None,
     ) -> None:
-        snapshots = tuple(sorted(self._processes, key=self._sort_key))
-        self._snapshots = {snapshot.pid: snapshot for snapshot in snapshots}
-        updates_were_enabled = self._table.updatesEnabled()
-        self._table.setUpdatesEnabled(False)
-        signals_were_blocked = self._table.blockSignals(True)
-        try:
-            self._table.setRowCount(len(snapshots))
-            selected_row: int | None = None
-            for row, snapshot in enumerate(snapshots):
-                pid_item = self._table_item(row, 0, str(snapshot.pid))
-                pid_item.setData(Qt.ItemDataRole.UserRole, snapshot.pid)
-                self._table_item(row, 1, snapshot.name)
-                self._table_item(
-                    row,
-                    2,
-                    (
-                        f"{snapshot.cpu_percent:.1f}%"
-                        if snapshot.cpu_percent is not None
-                        else "N/A"
-                    ),
-                )
-                self._table_item(
-                    row,
-                    3,
-                    self._format_memory(snapshot.memory_bytes),
-                )
-                self._table_item(row, 4, self._gpu_usage_text(snapshot))
-                if selected_key == (snapshot.pid, snapshot.create_time):
-                    selected_row = row
+        scroll_position = self._table.verticalScrollBar().value()
+        self._process_model.set_processes(self._processes)
+        self._restore_selection(selected_key)
+        self._table.verticalScrollBar().setValue(scroll_position)
+        self._update_status()
+        self._update_stop_button()
 
-            self._table.clearSelection()
-            if selected_row is not None:
-                self._table.selectRow(selected_row)
-        finally:
-            self._table.blockSignals(signals_were_blocked)
-            self._table.setUpdatesEnabled(updates_were_enabled)
-        status = f"{len(snapshots)} processes"
-        if self._sort_by.currentData() == "gpu" and not self._gpu_usage_available:
+    def _restore_selection(
+        self,
+        selected_key: tuple[int, float | None] | None,
+    ) -> None:
+        self._table.clearSelection()
+        if selected_key is None:
+            return
+        for row in range(self._process_model.rowCount()):
+            snapshot = self._process_model.snapshot_at(row)
+            if snapshot is not None and (
+                snapshot.pid,
+                snapshot.create_time,
+            ) == selected_key:
+                self._table.selectRow(row)
+                return
+
+    def _update_status(self) -> None:
+        status = f"{len(self._processes)} processes"
+        if (
+            self._sort_by.currentData() == "gpu"
+            and not self._process_model.gpu_usage_available
+        ):
             status += " · per-process GPU telemetry unavailable"
         self._status.setText(status)
-        self._update_stop_button()
 
     @Slot(str)
     def _refresh_failed(self, message: str) -> None:
@@ -279,16 +412,10 @@ class ProcessManagerPage(QWidget):
             self._worker_thread.wait()
 
     def _selected_snapshot(self) -> ProcessSnapshot | None:
-        selected_items = self._table.selectedItems()
-        if not selected_items:
+        selected_rows = self._table.selectionModel().selectedRows()
+        if not selected_rows:
             return None
-        pid_item = self._table.item(selected_items[0].row(), 0)
-        if pid_item is None:
-            return None
-        pid = pid_item.data(Qt.ItemDataRole.UserRole)
-        if not isinstance(pid, int):
-            return None
-        return self._snapshots.get(pid)
+        return self._process_model.snapshot_at(selected_rows[0].row())
 
     def _update_stop_button(self) -> None:
         if self._loading:
@@ -346,7 +473,15 @@ class ProcessManagerPage(QWidget):
         selected_key = (
             (selected.pid, selected.create_time) if selected is not None else None
         )
-        self._render_processes(selected_key)
+        scroll_position = self._table.verticalScrollBar().value()
+        self._process_model.sort(
+            _PROCESS_SORT_COLUMNS[self._sort_by.currentData()],
+            Qt.SortOrder.DescendingOrder,
+        )
+        self._restore_selection(selected_key)
+        self._table.verticalScrollBar().setValue(scroll_position)
+        self._update_status()
+        self._update_stop_button()
 
     def _observe_process_thresholds(
         self,
@@ -385,44 +520,3 @@ class ProcessManagerPage(QWidget):
                 else "",
             )
         self._process_threshold_notifications.retain(active_keys)
-
-    def _sort_key(
-        self,
-        snapshot: ProcessSnapshot,
-    ) -> tuple[bool, float, int]:
-        sort_by = self._sort_by.currentData()
-        if sort_by == "cpu":
-            value = snapshot.cpu_percent
-        elif sort_by == "memory":
-            value = snapshot.memory_bytes
-        else:
-            value = (
-                self._gpu_usage_by_pid.get(snapshot.pid)
-                if self._gpu_usage_available
-                else None
-            )
-        return (
-            value is None,
-            -float(value) if value is not None else 0.0,
-            snapshot.pid,
-        )
-
-    def _gpu_usage_text(self, snapshot: ProcessSnapshot) -> str:
-        if not self._gpu_usage_available:
-            return "N/A"
-        return f"{self._gpu_usage_by_pid.get(snapshot.pid, 0.0):.1f}%"
-
-    def _table_item(self, row: int, column: int, text: str) -> QTableWidgetItem:
-        item = self._table.item(row, column)
-        if item is None:
-            item = QTableWidgetItem()
-            self._table.setItem(row, column, item)
-        if item.text() != text:
-            item.setText(text)
-        return item
-
-    @staticmethod
-    def _format_memory(memory_bytes: int | None) -> str:
-        if memory_bytes is None:
-            return "N/A"
-        return f"{memory_bytes / (1024 * 1024):.1f} MiB"

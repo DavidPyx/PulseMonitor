@@ -1,8 +1,14 @@
 """Application color palettes."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
 
-from src.services.settings import ThemeName
+from PySide6.QtGui import QColor
+from src.services.settings import (
+    CUSTOM_THEME_COLOR_DEFAULTS,
+    ThemeName,
+)
 
 
 @dataclass(frozen=True)
@@ -130,14 +136,54 @@ _THEMES = {
 }
 
 
-def theme_colors(theme: ThemeName) -> ThemeColors:
+def theme_colors(
+    theme: ThemeName,
+    custom_colors: Mapping[str, str] | None = None,
+) -> ThemeColors:
     """Return the palette for a supported theme."""
+    if theme == "custom":
+        colors = {
+            **CUSTOM_THEME_COLOR_DEFAULTS,
+            **(custom_colors or {}),
+        }
+        text = colors["text"]
+        accent = colors["accent"]
+        surface = colors["surface"]
+        return replace(
+            _THEMES["dark"],
+            background=colors["background"],
+            foreground=text,
+            heading=text,
+            body=text,
+            muted=text,
+            card=surface,
+            border=surface,
+            badge_background=surface,
+            badge_foreground=text,
+            icon_background=accent,
+            nav_active_background=accent,
+            nav_active_border=accent,
+            accent=accent,
+            button_background=surface,
+            button_hover=accent,
+        )
     return _THEMES[theme]
 
 
-def stylesheet_for(theme: ThemeName) -> str:
+def stylesheet_for(
+    theme: ThemeName,
+    custom_colors: Mapping[str, str] | None = None,
+) -> str:
     """Return the application stylesheet for the selected theme."""
-    colors = theme_colors(theme)
+    colors = theme_colors(theme, custom_colors)
+    arrow_icon = (
+        "chevron-down-light.svg"
+        if QColor(colors.foreground).lightness() > 127
+        else "chevron-down-dark.svg"
+    )
+    arrow_path = (
+        Path(__file__).resolve().parents[2] / "assets" / "icons" / arrow_icon
+    ).as_posix()
     stylesheet = f"""
         QWidget#dashboardRoot, QDialog#settingsDialog {{
             background-color: {colors.background};
@@ -229,12 +275,37 @@ def stylesheet_for(theme: ThemeName) -> str:
         QLabel#dialogTitle {{
             font-size: 20px;
         }}
+        QLabel#settingsSectionHeading, QLabel#uptimeLabel {{
+            color: {colors.muted};
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 1px;
+        }}
+        QLabel#uptimeValue {{
+            color: {colors.heading};
+            font-size: 19px;
+            font-weight: 700;
+        }}
         QComboBox {{
             background-color: {colors.card};
             border: 1px solid {colors.border};
             border-radius: 8px;
             color: {colors.foreground};
-            padding: 8px 10px;
+            padding: 8px 34px 8px 10px;
+        }}
+        QComboBox::drop-down {{
+            background-color: transparent;
+            border-left: 1px solid {colors.border};
+            border-top-right-radius: 7px;
+            border-bottom-right-radius: 7px;
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 26px;
+        }}
+        QComboBox::down-arrow {{
+            image: url("{arrow_path}");
+            width: 12px;
+            height: 12px;
         }}
         QComboBox:hover, QSpinBox:hover {{
             border-color: {colors.accent};
@@ -303,6 +374,61 @@ def stylesheet_for(theme: ThemeName) -> str:
             background-color: {colors.button_hover};
             border-color: {colors.accent};
         }}
+        QFrame#settingsPanel {{
+            background-color: transparent;
+            border: 1px solid {colors.border};
+            border-radius: 12px;
+        }}
+        QTabWidget#settingsTabs,
+        QTabWidget#settingsTabs::pane {{
+            background-color: transparent;
+            border: none;
+        }}
+        QScrollArea#appearanceScrollArea,
+        QWidget#appearanceViewport,
+        QWidget#appearanceContent {{
+            background-color: transparent;
+            border: none;
+        }}
+        QTabBar#settingsTabBar {{
+            background-color: {colors.card};
+            border-bottom: 1px solid {colors.border};
+            border-top-left-radius: 11px;
+            border-top-right-radius: 11px;
+        }}
+        QTabBar#settingsTabBar::tab {{
+            background-color: transparent;
+            border: none;
+            border-right: 1px solid {colors.border};
+            color: {colors.body};
+            padding: 9px 14px;
+        }}
+        QTabBar#settingsTabBar::tab:first {{
+            border-top-left-radius: 11px;
+        }}
+        QTabBar#settingsTabBar::tab:last {{
+            border-right: none;
+            border-top-right-radius: 11px;
+        }}
+        QTabBar#settingsTabBar::tab:selected {{
+            background-color: {colors.icon_background};
+            color: {colors.accent};
+        }}
+        QCheckBox {{
+            color: {colors.body};
+            spacing: 9px;
+        }}
+        QCheckBox::indicator {{
+            background-color: {colors.card};
+            border: 1px solid {colors.border};
+            border-radius: 5px;
+            height: 17px;
+            width: 17px;
+        }}
+        QCheckBox::indicator:checked {{
+            background-color: {colors.accent};
+            border-color: {colors.accent};
+        }}
         QToolTip {{
             background-color: {colors.card};
             border: 1px solid {colors.border};
@@ -359,7 +485,7 @@ def stylesheet_for(theme: ThemeName) -> str:
             border: 1px solid {colors.border};
             border-radius: 12px;
         }}
-        QTableWidget#temperatureTable, QTableWidget#processTable {{
+        QTableWidget#temperatureTable, QTableView#processTable {{
             alternate-background-color: {colors.badge_background};
             background-color: {colors.card};
             border: 1px solid {colors.border};
@@ -368,7 +494,7 @@ def stylesheet_for(theme: ThemeName) -> str:
             selection-background-color: {colors.accent};
         }}
         QTableWidget#temperatureTable QHeaderView::section,
-        QTableWidget#processTable QHeaderView::section {{
+        QTableView#processTable QHeaderView::section {{
             background-color: {colors.badge_background};
             border: none;
             color: {colors.badge_foreground};
@@ -432,6 +558,30 @@ def stylesheet_for(theme: ThemeName) -> str:
             );
             border: 1px solid rgba(226, 239, 255, 0.31);
             border-radius: 20px;
+        }
+        QLabel#metricName {
+            color: #c9d8f2;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.7px;
+        }
+        QLabel#metricValue[metricKey="cpu"] {
+            color: #c8d0ff;
+        }
+        QLabel#metricValue[metricKey="memory"] {
+            color: #80e5d4;
+        }
+        QLabel#metricValue[metricKey="storage"] {
+            color: #ffd08d;
+        }
+        QLabel#networkMetricValue[metricKey="network"] {
+            color: #8ce9a7;
+        }
+        QLabel#metricValue[metricKey="gpu"] {
+            color: #ffb39e;
+        }
+        QLabel#metricValue[metricKey="temperature"] {
+            color: #f5cb91;
         }
         QFrame#metricCard:hover {
             background: qlineargradient(
@@ -516,13 +666,23 @@ def stylesheet_for(theme: ThemeName) -> str:
             border: 1px solid rgba(219, 236, 255, 0.27);
             border-radius: 11px;
         }
+        QComboBox::drop-down {
+            background: qlineargradient(
+                x1: 0, y1: 0, x2: 0, y2: 1,
+                stop: 0 rgba(245, 250, 255, 0.1),
+                stop: 1 rgba(132, 163, 225, 0.035)
+            );
+            border-left: 1px solid rgba(219, 236, 255, 0.2);
+            border-top-right-radius: 10px;
+            border-bottom-right-radius: 10px;
+        }
         QComboBox QAbstractItemView {
             background-color: #182440;
             border: 1px solid rgba(220, 237, 255, 0.38);
             selection-background-color: rgba(146, 190, 255, 0.28);
             selection-color: #f3f8ff;
         }
-        QTableWidget#temperatureTable, QTableWidget#processTable {
+        QTableWidget#temperatureTable, QTableView#processTable {
             alternate-background-color: rgba(179, 205, 255, 0.075);
             background-color: rgba(228, 239, 255, 0.07);
             border: 1px solid rgba(220, 237, 255, 0.32);
@@ -531,7 +691,7 @@ def stylesheet_for(theme: ThemeName) -> str:
             selection-background-color: rgba(137, 183, 255, 0.28);
         }
         QTableWidget#temperatureTable QHeaderView::section,
-        QTableWidget#processTable QHeaderView::section {
+        QTableView#processTable QHeaderView::section {
             background-color: rgba(213, 230, 255, 0.12);
             border-bottom: 1px solid rgba(220, 237, 255, 0.22);
             color: #e6f0ff;
@@ -573,6 +733,68 @@ def stylesheet_for(theme: ThemeName) -> str:
             border: 1px solid rgba(228, 241, 255, 0.16);
             border-radius: 15px;
         }
+        QFrame#settingsPanel {
+            background: qlineargradient(
+                x1: 0, y1: 0, x2: 1, y2: 1,
+                stop: 0 rgba(238, 248, 255, 0.075),
+                stop: 1 rgba(133, 164, 225, 0.055)
+            );
+            border: 1px solid rgba(224, 240, 255, 0.29);
+            border-radius: 16px;
+        }
+        QTabWidget#settingsTabs,
+        QTabWidget#settingsTabs::pane {
+            background: transparent;
+            border: none;
+        }
+        QTabBar#settingsTabBar {
+            background: qlineargradient(
+                x1: 0, y1: 0, x2: 0, y2: 1,
+                stop: 0 rgba(240, 248, 255, 0.12),
+                stop: 1 rgba(145, 174, 231, 0.055)
+            );
+            border-bottom: 1px solid rgba(224, 240, 255, 0.2);
+            border-top-left-radius: 15px;
+            border-top-right-radius: 15px;
+        }
+        QTabBar#settingsTabBar::tab {
+            background: transparent;
+            border: none;
+            border-right: 1px solid rgba(220, 237, 255, 0.2);
+            color: #b7c9e6;
+            padding: 10px 14px;
+        }
+        QTabBar#settingsTabBar::tab:first {
+            border-top-left-radius: 15px;
+        }
+        QTabBar#settingsTabBar::tab:last {
+            border-right: none;
+            border-top-right-radius: 15px;
+        }
+        QTabBar#settingsTabBar::tab:selected {
+            background: qlineargradient(
+                x1: 0, y1: 0, x2: 0, y2: 1,
+                stop: 0 rgba(242, 250, 255, 0.2),
+                stop: 1 rgba(146, 190, 255, 0.09)
+            );
+            color: #f3f8ff;
+        }
+        QCheckBox::indicator {
+            background: qlineargradient(
+                x1: 0, y1: 0, x2: 0, y2: 1,
+                stop: 0 rgba(240, 248, 255, 0.2),
+                stop: 1 rgba(133, 165, 230, 0.11)
+            );
+            border: 1px solid rgba(222, 239, 255, 0.38);
+        }
+        QCheckBox::indicator:checked {
+            background: qlineargradient(
+                x1: 0, y1: 0, x2: 0, y2: 1,
+                stop: 0 #c6e7ff,
+                stop: 1 #819cff
+            );
+            border-color: #d7edff;
+        }
         QToolButton#menuButton:hover, QToolButton#navigationButton:hover {
             background: qlineargradient(
                 x1: 0, y1: 0, x2: 0, y2: 1,
@@ -581,8 +803,14 @@ def stylesheet_for(theme: ThemeName) -> str:
             );
             border-color: rgba(220, 234, 255, 0.28);
         }
+        QScrollBar:vertical {
+            width: 8px;
+        }
+        QScrollBar:horizontal {
+            height: 8px;
+        }
         QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
-            background-color: rgba(205, 224, 255, 0.38);
+            background-color: rgba(205, 224, 255, 0.2);
         }
         QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
             background-color: #9bc5ff;
