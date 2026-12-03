@@ -1,5 +1,6 @@
 """Tests for persisted local preferences."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -13,12 +14,14 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QLabel,
     QPushButton,
     QScrollArea,
     QSpinBox,
     QTabWidget,
 )
 
+from src import __version__
 from src.core.temperature_units import fahrenheit_to_celsius
 from src.services.settings import SettingsService
 from src.ui.settings import SettingsDialog
@@ -46,6 +49,7 @@ class SettingsServiceTests(unittest.TestCase):
                 fahrenheit_to_celsius(203),
                 "fahrenheit",
                 custom_theme_colors=custom_colors,
+                start_minimized=True,
             )
             geometry = QByteArray(b"saved-window-geometry")
             service.set_window_geometry(geometry)
@@ -67,6 +71,7 @@ class SettingsServiceTests(unittest.TestCase):
                 "#123456",
             )
             self.assertEqual(reloaded.theme(), "light")
+            self.assertTrue(reloaded.start_minimized())
             self.assertEqual(reloaded.window_geometry(), geometry)
 
     def test_monitoring_and_alert_threshold_defaults(self) -> None:
@@ -159,6 +164,7 @@ class SettingsServiceTests(unittest.TestCase):
                 QSpinBox,
                 "overheatAlertThreshold",
             )
+            start_minimized = dialog.findChild(QCheckBox, "startMinimized")
             temperature_unit = dialog.findChild(QComboBox, "temperatureUnit")
             theme = dialog.findChild(QComboBox, "theme")
             tabs = dialog.findChild(QTabWidget, "settingsTabs")
@@ -172,6 +178,7 @@ class SettingsServiceTests(unittest.TestCase):
             self.assertIsNotNone(process_cpu_threshold)
             self.assertIsNotNone(process_memory_threshold)
             self.assertIsNotNone(overheating_threshold)
+            self.assertIsNotNone(start_minimized)
             self.assertIsNotNone(temperature_unit)
             self.assertIsNotNone(theme)
             self.assertIsNotNone(tabs)
@@ -181,7 +188,7 @@ class SettingsServiceTests(unittest.TestCase):
             self.assertFalse(appearance_scroll.widget().autoFillBackground())
             self.assertEqual(
                 [tabs.tabText(index) for index in range(tabs.count())],
-                ["General", "Notifications", "Appearance", "Startup"],
+                ["General", "Notifications", "Appearance", "Startup", "About"],
             )
             custom_background = dialog.findChild(
                 QPushButton,
@@ -207,6 +214,7 @@ class SettingsServiceTests(unittest.TestCase):
             )
             self.assertEqual(overheating_threshold.value(), 185)
             overheating_threshold.setValue(194)
+            start_minimized.setChecked(True)
             theme.setCurrentIndex(theme.findData("custom"))
             self.assertFalse(dialog._custom_colors_group.isHidden())
             theme.setCurrentIndex(theme.findData("liquid_glass"))
@@ -226,7 +234,32 @@ class SettingsServiceTests(unittest.TestCase):
             )
             self.assertEqual(settings.temperature_unit(), "fahrenheit")
             self.assertEqual(settings.theme(), "liquid_glass")
+            self.assertTrue(settings.start_minimized())
             self.assertEqual(dialog.result(), SettingsDialog.DialogCode.Accepted)
+
+    def test_about_tab_shows_version_and_project_information(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            settings = SettingsService(
+                QSettings(
+                    os.path.join(directory, "settings.ini"),
+                    QSettings.Format.IniFormat,
+                )
+            )
+            dialog = SettingsDialog(settings)
+
+            version = dialog.findChild(QLabel, "aboutVersion")
+            description = dialog.findChild(QLabel, "aboutDescription")
+            project_link = dialog.findChild(QLabel, "aboutProjectLink")
+
+            self.assertIsNotNone(version)
+            self.assertEqual(version.text(), f"Version {__version__}")
+            self.assertIsNotNone(description)
+            self.assertIn("offline-first", description.text())
+            self.assertIsNotNone(project_link)
+            self.assertIn(
+                "https://github.com/DavidPyx/PulseMonitor",
+                project_link.text(),
+            )
 
     def test_preferences_tabs_form_a_segmented_control(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -279,6 +312,89 @@ class SettingsServiceTests(unittest.TestCase):
                 "#123ABC",
             )
             self.assertEqual(settings.theme(), "custom")
+
+    def test_custom_theme_can_be_exported_and_imported(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            theme_path = os.path.join(directory, "custom-theme.json")
+            settings = SettingsService(
+                QSettings(
+                    os.path.join(directory, "settings.ini"),
+                    QSettings.Format.IniFormat,
+                )
+            )
+            dialog = SettingsDialog(settings)
+            imported_colors = settings.custom_theme_colors()
+            imported_colors["background"] = "#123ABC"
+            dialog._custom_colors = imported_colors
+
+            with (
+                patch(
+                    "src.ui.settings.QFileDialog.getSaveFileName",
+                    return_value=(theme_path, "PulseMonitor themes (*.json)"),
+                ),
+                patch("src.ui.settings.QMessageBox.information"),
+            ):
+                dialog._export_custom_theme()
+
+            with open(theme_path, encoding="utf-8") as exported_file:
+                theme_file = json.load(exported_file)
+            self.assertEqual(theme_file["format"], "PulseMonitor custom theme")
+            self.assertEqual(theme_file["version"], 1)
+            self.assertEqual(theme_file["colors"], imported_colors)
+
+            dialog._custom_colors = settings.custom_theme_colors()
+            with (
+                patch(
+                    "src.ui.settings.QFileDialog.getOpenFileName",
+                    return_value=(theme_path, "PulseMonitor themes (*.json)"),
+                ),
+                patch("src.ui.settings.QMessageBox.information"),
+            ):
+                dialog._import_custom_theme()
+
+            self.assertEqual(dialog._theme.currentData(), "custom")
+            self.assertEqual(dialog._custom_colors, imported_colors)
+            dialog._save()
+            self.assertEqual(settings.custom_theme_colors(), imported_colors)
+
+    def test_custom_theme_import_rejects_invalid_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            theme_path = os.path.join(directory, "invalid-theme.json")
+            invalid_colors = SettingsService(
+                QSettings(
+                    os.path.join(directory, "settings.ini"),
+                    QSettings.Format.IniFormat,
+                )
+            ).custom_theme_colors()
+            invalid_colors["background"] = "not-a-color"
+            with open(theme_path, "w", encoding="utf-8") as theme_file:
+                json.dump(
+                    {
+                        "format": "PulseMonitor custom theme",
+                        "version": 1,
+                        "colors": invalid_colors,
+                    },
+                    theme_file,
+                )
+            settings = SettingsService(
+                QSettings(
+                    os.path.join(directory, "settings.ini"),
+                    QSettings.Format.IniFormat,
+                )
+            )
+            dialog = SettingsDialog(settings)
+            original_colors = dialog._custom_colors.copy()
+            with (
+                patch(
+                    "src.ui.settings.QFileDialog.getOpenFileName",
+                    return_value=(theme_path, "PulseMonitor themes (*.json)"),
+                ),
+                patch("src.ui.settings.QMessageBox.critical") as show_error,
+            ):
+                dialog._import_custom_theme()
+
+            show_error.assert_called_once()
+            self.assertEqual(dialog._custom_colors, original_colors)
 
     def test_startup_tab_creates_user_controlled_autostart(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -333,9 +449,33 @@ class SettingsServiceTests(unittest.TestCase):
         self.assertIn("#4dd0c8", stylesheets["ocean"])
         self.assertIn("#79d99a", stylesheets["forest"])
         self.assertIn("#ff9f80", stylesheets["sunset"])
+        self.assertIn("#b7a5ff", stylesheets["midnight"])
+        self.assertIn("#87e0b0", stylesheets["aurora"])
+        self.assertIn("#ff9bc3", stylesheets["rose"])
+        self.assertIn("#f4efe6", stylesheets["sand"])
         self.assertIn("qlineargradient", stylesheets["liquid_glass"])
         self.assertIn("rgba(255, 255, 255", stylesheets["liquid_glass"])
         self.assertEqual(len(stylesheets), len(set(stylesheets.values())))
+
+    def test_custom_theme_preference_tabs_keep_text_contrast(self) -> None:
+        custom_colors = {
+            "background": "#FFFFFF",
+            "surface": "#FFFFFF",
+            "text": "#FFFFFF",
+            "accent": "#0000FF",
+        }
+        stylesheet = stylesheet_for("custom", custom_colors)
+        tab_rule = stylesheet.split(
+            "QTabBar#settingsTabBar::tab {",
+            1,
+        )[1].split("}", 1)[0]
+        selected_tab_rule = stylesheet.split(
+            "QTabBar#settingsTabBar::tab:selected {",
+            1,
+        )[1].split("}", 1)[0]
+
+        self.assertIn("color: #101522;", tab_rule)
+        self.assertIn("color: #F5F8FF;", selected_tab_rule)
 
     def test_navigation_selection_uses_theme_specific_colors(self) -> None:
         active_backgrounds = {

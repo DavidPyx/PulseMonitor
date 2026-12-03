@@ -5,6 +5,7 @@ import sys
 from PySide6.QtWidgets import QApplication
 
 from src import __version__
+from src.services.settings import SettingsService
 from src.ui.dashboard import Dashboard
 
 
@@ -13,8 +14,12 @@ def main() -> int:
     app.setApplicationName("PulseMonitor")
     app.setApplicationVersion(__version__)
 
-    dashboard = Dashboard()
-    dashboard.show()
+    settings = SettingsService()
+    dashboard = Dashboard(settings)
+    if settings.start_minimized():
+        dashboard.showMinimized()
+    else:
+        dashboard.show()
 
     return app.exec()
 

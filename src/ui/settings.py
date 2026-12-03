@@ -1,15 +1,20 @@
 """User interface for local application preferences."""
 
+import json
+from pathlib import Path
+
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
     QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
+    QHBoxLayout,
     QLabel,
     QMessageBox,
     QPushButton,
@@ -21,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src import __version__
 from src.core.temperature_units import (
     TemperatureUnit,
     from_celsius,
@@ -47,6 +53,8 @@ _CUSTOM_COLOR_LABELS = {
     "graph_gpu": "GPU graph",
     "graph_temperature": "Temperature graph",
 }
+_CUSTOM_THEME_FORMAT = "PulseMonitor custom theme"
+_CUSTOM_THEME_VERSION = 1
 
 
 class SettingsDialog(QDialog):
@@ -107,6 +115,7 @@ class SettingsDialog(QDialog):
         self._create_notifications_tab()
         self._create_appearance_tab()
         self._create_startup_tab()
+        self._create_about_tab()
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save
@@ -260,6 +269,16 @@ class SettingsDialog(QDialog):
         color_group = QWidget()
         color_layout = QVBoxLayout(color_group)
         color_layout.setContentsMargins(0, 0, 0, 0)
+        theme_actions = QHBoxLayout()
+        import_theme = QPushButton("Import theme")
+        import_theme.setObjectName("importCustomTheme")
+        import_theme.clicked.connect(self._import_custom_theme)
+        export_theme = QPushButton("Export theme")
+        export_theme.setObjectName("exportCustomTheme")
+        export_theme.clicked.connect(self._export_custom_theme)
+        theme_actions.addWidget(import_theme)
+        theme_actions.addWidget(export_theme)
+        color_layout.addLayout(theme_actions)
         interface_heading = QLabel("Interface colors")
         interface_heading.setObjectName("settingsSectionHeading")
         color_layout.addSpacing(8)
@@ -309,6 +328,19 @@ class SettingsDialog(QDialog):
         self._autostart.setEnabled(self._autostart_service.supported)
         layout.addWidget(self._autostart)
 
+        self._start_minimized = QCheckBox("Start PulseMonitor minimized")
+        self._start_minimized.setObjectName("startMinimized")
+        self._start_minimized.setChecked(self._settings.start_minimized())
+        layout.addWidget(self._start_minimized)
+
+        start_minimized_description = QLabel(
+            "The dashboard opens minimized and can be restored from the taskbar "
+            "or system tray."
+        )
+        start_minimized_description.setObjectName("dialogDescription")
+        start_minimized_description.setWordWrap(True)
+        layout.addWidget(start_minimized_description)
+
         description = QLabel(
             "Autostart is configured for this user account on Linux. "
             "It is off by default."
@@ -320,6 +352,59 @@ class SettingsDialog(QDialog):
         layout.addWidget(description)
         layout.addStretch(1)
         self._add_tab(page, "Startup")
+
+    def _create_about_tab(self) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(18, 24, 18, 18)
+        layout.setSpacing(10)
+
+        logo = QLabel()
+        logo.setObjectName("aboutLogo")
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo_pixmap = QPixmap(
+            str(Path(__file__).resolve().parents[2] / "PulseMonitor.png")
+        )
+        if not logo_pixmap.isNull():
+            logo.setPixmap(
+                logo_pixmap.scaled(
+                    88,
+                    88,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        layout.addWidget(logo)
+
+        name = QLabel("PulseMonitor")
+        name.setObjectName("aboutName")
+        name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(name)
+
+        version = QLabel(f"Version {__version__}")
+        version.setObjectName("aboutVersion")
+        version.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(version)
+
+        description = QLabel(
+            "An offline-first desktop system monitor. Basic monitoring works "
+            "without an account or internet connection."
+        )
+        description.setObjectName("aboutDescription")
+        description.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        description.setWordWrap(True)
+        layout.addWidget(description)
+
+        project_link = QLabel(
+            '<a href="https://github.com/DavidPyx/PulseMonitor">'
+            "View project on GitHub</a>"
+        )
+        project_link.setObjectName("aboutProjectLink")
+        project_link.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        project_link.setOpenExternalLinks(True)
+        layout.addWidget(project_link)
+        layout.addStretch(1)
+        self._add_tab(page, "About")
 
     def _add_tab(self, page: QWidget, title: str) -> None:
         self._tabs.addTab(page, title)
@@ -360,6 +445,101 @@ class SettingsDialog(QDialog):
             "}"
             "QPushButton:hover { border-color: #9bc5ff; }"
         )
+
+    def _export_custom_theme(self) -> None:
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export custom theme",
+            "PulseMonitor-custom-theme.json",
+            "PulseMonitor themes (*.json)",
+        )
+        if not file_path:
+            return
+        if Path(file_path).suffix.lower() != ".json":
+            file_path = f"{file_path}.json"
+
+        theme_file = {
+            "format": _CUSTOM_THEME_FORMAT,
+            "version": _CUSTOM_THEME_VERSION,
+            "colors": self._custom_colors,
+        }
+        try:
+            Path(file_path).write_text(
+                json.dumps(theme_file, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as error:
+            QMessageBox.critical(
+                self,
+                "Could not export custom theme",
+                str(error),
+            )
+            return
+        QMessageBox.information(
+            self,
+            "Custom theme exported",
+            f"Theme saved to {file_path}.",
+        )
+
+    def _import_custom_theme(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import custom theme",
+            "",
+            "PulseMonitor themes (*.json)",
+        )
+        if not file_path:
+            return
+
+        try:
+            theme_path = Path(file_path)
+            if theme_path.stat().st_size > 64 * 1024:
+                raise ValueError("Custom theme files must be smaller than 64 KB.")
+            theme_file = json.loads(theme_path.read_text(encoding="utf-8"))
+            colors = self._validate_custom_theme_file(theme_file)
+        except (OSError, UnicodeError, ValueError) as error:
+            QMessageBox.critical(
+                self,
+                "Could not import custom theme",
+                str(error),
+            )
+            return
+
+        self._custom_colors = colors
+        for key in self._custom_colors:
+            self._update_custom_color_button(key)
+        self._theme.setCurrentIndex(self._theme.findData("custom"))
+        self._theme_selection_changed(self._theme.currentIndex())
+        QMessageBox.information(
+            self,
+            "Custom theme imported",
+            "Theme colors are loaded. Save preferences to apply them.",
+        )
+
+    @staticmethod
+    def _validate_custom_theme_file(theme_file: object) -> dict[str, str]:
+        if not isinstance(theme_file, dict):
+            raise ValueError("The selected file is not a custom theme.")
+        if (
+            theme_file.get("format") != _CUSTOM_THEME_FORMAT
+            or type(theme_file.get("version")) is not int
+            or theme_file["version"] != _CUSTOM_THEME_VERSION
+        ):
+            raise ValueError("The selected file has an unsupported theme format.")
+        colors = theme_file.get("colors")
+        if not isinstance(colors, dict):
+            raise ValueError("The custom theme file is missing its colors.")
+        if set(colors) != set(CUSTOM_THEME_COLOR_DEFAULTS):
+            raise ValueError("The custom theme file must include every theme color.")
+
+        validated_colors: dict[str, str] = {}
+        for key in CUSTOM_THEME_COLOR_DEFAULTS:
+            color = colors[key]
+            if not isinstance(color, str):
+                raise ValueError(f"Invalid custom theme color {key}: {color}")
+            SettingsService.validate_custom_theme_color(color, key)
+            validated_colors[key] = color
+        return validated_colors
 
     def _theme_selection_changed(self, index: int) -> None:
         if index < 0:
@@ -425,6 +605,7 @@ class SettingsDialog(QDialog):
                 ),
                 self._temperature_display_unit,
                 custom_theme_colors=self._custom_colors,
+                start_minimized=self._start_minimized.isChecked(),
             )
             if (
                 self._autostart_service.supported

@@ -14,6 +14,10 @@ ThemeName = Literal[
     "ocean",
     "forest",
     "sunset",
+    "midnight",
+    "aurora",
+    "rose",
+    "sand",
     "liquid_glass",
     "custom",
 ]
@@ -42,6 +46,10 @@ class SettingsService:
         "ocean",
         "forest",
         "sunset",
+        "midnight",
+        "aurora",
+        "rose",
+        "sand",
         "liquid_glass",
         "custom",
     )
@@ -150,6 +158,9 @@ class SettingsService:
         self._settings.setValue("appearance/theme", theme)
         self._sync()
 
+    def start_minimized(self) -> bool:
+        return self._settings.value("startup/start_minimized", False, type=bool)
+
     def custom_theme_colors(self) -> dict[str, str]:
         colors: dict[str, str] = {}
         for key, default in CUSTOM_THEME_COLOR_DEFAULTS.items():
@@ -158,7 +169,7 @@ class SettingsService:
                 default,
                 type=str,
             )
-            self._validate_color(value, key, stored=True)
+            self.validate_custom_theme_color(value, key, stored=True)
             colors[key] = value
         return colors
 
@@ -172,6 +183,7 @@ class SettingsService:
         overheating_threshold: float,
         temperature_unit: TemperatureUnit = DEFAULT_TEMPERATURE_UNIT,
         custom_theme_colors: Mapping[str, str] | None = None,
+        start_minimized: bool | None = None,
     ) -> None:
         if interval not in self.REFRESH_INTERVALS_MS:
             raise ValueError(f"Unsupported refresh interval: {interval}")
@@ -194,6 +206,8 @@ class SettingsService:
         )
         if temperature_unit not in ("celsius", "fahrenheit"):
             raise ValueError(f"Unsupported temperature unit: {temperature_unit}")
+        if start_minimized is not None and not isinstance(start_minimized, bool):
+            raise ValueError("Start minimized must be a boolean")
         if theme not in self.SUPPORTED_THEMES:
             raise ValueError(f"Unsupported theme: {theme}")
         validated_colors: dict[str, str] = {}
@@ -201,7 +215,7 @@ class SettingsService:
             for key, value in custom_theme_colors.items():
                 if key not in CUSTOM_THEME_COLOR_DEFAULTS:
                     raise ValueError(f"Unsupported custom theme color: {key}")
-                self._validate_color(value, key)
+                self.validate_custom_theme_color(value, key)
                 validated_colors[key] = value
         self._settings.setValue("monitoring/refresh_interval_ms", interval)
         self._settings.setValue("monitoring/process_refresh_interval_ms", process_interval)
@@ -219,6 +233,8 @@ class SettingsService:
         )
         self._settings.setValue("monitoring/temperature_unit", temperature_unit)
         self._settings.setValue("appearance/theme", theme)
+        if start_minimized is not None:
+            self._settings.setValue("startup/start_minimized", start_minimized)
         for key, value in validated_colors.items():
             self._settings.setValue(f"appearance/custom_colors/{key}", value)
         self._sync()
@@ -257,8 +273,13 @@ class SettingsService:
             raise ValueError(f"{prefix} {label}: {threshold}")
 
     @staticmethod
-    def _validate_color(value: str, name: str, *, stored: bool = False) -> None:
-        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", value):
+    def validate_custom_theme_color(
+        value: str,
+        name: str,
+        *,
+        stored: bool = False,
+    ) -> None:
+        if not isinstance(value, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", value):
             prefix = "Invalid stored" if stored else "Invalid"
             raise ValueError(f"{prefix} custom theme color {name}: {value}")
 

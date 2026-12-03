@@ -12,7 +12,17 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QByteArray, QAbstractAnimation, QThread, QTimer, Qt
+from PySide6.QtCore import (
+    QByteArray,
+    QAbstractAnimation,
+    QEvent,
+    QPointF,
+    QThread,
+    QTimer,
+    QSize,
+    Qt,
+)
+from PySide6.QtGui import QEnterEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,6 +39,7 @@ from src.monitoring.temperature import (
     TemperatureReading,
 )
 from src.monitoring.usage import ResourceUsage
+from src.ui.theme import CUSTOM_THEME_COLOR_DEFAULTS
 
 
 class DashboardTests(unittest.TestCase):
@@ -113,6 +124,48 @@ class DashboardTests(unittest.TestCase):
             all(button.width() == 44 for button in dashboard._navigation_buttons)
         )
 
+    def test_custom_theme_selected_navigation_icon_has_contrast(self) -> None:
+        custom_colors = {
+            **CUSTOM_THEME_COLOR_DEFAULTS,
+            "background": "#080808",
+            "surface": "#161616",
+            "text": "#FFFFFF",
+            "accent": "#000000",
+        }
+        with (
+            patch("src.ui.dashboard.SettingsService.theme", return_value="custom"),
+            patch(
+                "src.ui.dashboard.SettingsService.custom_theme_colors",
+                return_value=custom_colors,
+            ),
+        ):
+            dashboard = self._create_dashboard()
+
+        selected_icon = dashboard._navigation_buttons[0].icon().pixmap(
+            QSize(24, 24)
+        ).toImage()
+        visible_colors = {
+            selected_icon.pixelColor(x, y).name()
+            for x in range(selected_icon.width())
+            for y in range(selected_icon.height())
+            if selected_icon.pixelColor(x, y).alpha() > 0
+        }
+        self.assertIn("#f5f8ff", visible_colors)
+
+        dashboard._navigation_buttons[1].click()
+        deselected_icon = dashboard._navigation_buttons[0].icon().pixmap(
+            QSize(24, 24)
+        ).toImage()
+        self.assertIn(
+            "#000000",
+            {
+                deselected_icon.pixelColor(x, y).name()
+                for x in range(deselected_icon.width())
+                for y in range(deselected_icon.height())
+                if deselected_icon.pixelColor(x, y).alpha() > 0
+            },
+        )
+
     def test_invalid_saved_geometry_is_replaced(self) -> None:
         with (
             patch(
@@ -138,6 +191,118 @@ class DashboardTests(unittest.TestCase):
             self._wait_for_metrics_refresh(dashboard)
 
         self.assertEqual(dashboard._system_uptime_value.text(), "1d 1h 1m")
+
+    def test_clicking_usage_metric_opens_and_restores_its_fullscreen_graph(self) -> None:
+        dashboard = self._create_dashboard()
+        dashboard.show()
+        graph = dashboard._graphs["cpu"]
+
+        QTest.mouseClick(
+            dashboard._metric_values["cpu"],
+            Qt.MouseButton.LeftButton,
+        )
+
+        page = dashboard._fullscreen_graph_page
+        self.assertIsNotNone(page)
+        self.assertIs(dashboard._root_stack.currentWidget(), page)
+        self.assertFalse(dashboard.isFullScreen())
+        self.assertIs(graph.parentWidget(), page)
+        self.assertTrue(dashboard._graph_zoom_preview.isVisible())
+        self.assertIsNotNone(dashboard._graph_zoom_animation)
+        self.assertEqual(
+            dashboard._graph_zoom_animation.state(),
+            QAbstractAnimation.State.Running,
+        )
+        self.assertGreater(
+            dashboard._graph_zoom_animation.endValue().width(),
+            dashboard._graph_zoom_animation.startValue().width(),
+        )
+        self.assertGreater(
+            dashboard._graph_zoom_animation.endValue().height(),
+            dashboard._graph_zoom_animation.startValue().height(),
+        )
+        QTest.qWait(500)
+        self.assertIsNone(dashboard._graph_zoom_animation)
+        self.assertTrue(graph.isVisible())
+        back_button = page.findChild(QPushButton, "fullscreenBackButton")
+        self.assertIsNotNone(back_button)
+        QTest.mouseClick(back_button, Qt.MouseButton.LeftButton)
+
+        self.assertIsNone(dashboard._fullscreen_graph_page)
+        self.assertIs(dashboard._root_stack.currentWidget(), dashboard._root_widget)
+        self.assertIs(graph.parentWidget(), dashboard._graphs_layout.parentWidget())
+        self.assertIs(
+            dashboard._graphs_layout.itemAtPosition(*dashboard._graph_positions["cpu"]).widget(),
+            graph,
+        )
+        self.assertIsNotNone(dashboard._graph_zoom_animation)
+        self.assertTrue(dashboard._graph_zoom_preview.isVisible())
+        self.assertGreater(
+            dashboard._graph_zoom_animation.startValue().width(),
+            dashboard._graph_zoom_animation.endValue().width(),
+        )
+        QTest.qWait(500)
+        self.assertIsNone(dashboard._graph_zoom_animation)
+
+    def test_usage_and_graph_cards_have_hover_highlights(self) -> None:
+        dashboard = self._create_dashboard()
+        dashboard.show()
+        metric_card = dashboard._metric_cards["cpu"]
+        graph_card = dashboard._graphs["cpu"]
+
+        self.assertEqual(
+            metric_card.cursor().shape(),
+            Qt.CursorShape.PointingHandCursor,
+        )
+        self.assertEqual(
+            graph_card.cursor().shape(),
+            Qt.CursorShape.PointingHandCursor,
+        )
+        QApplication.sendEvent(
+            metric_card,
+            QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)),
+        )
+        QTest.qWait(250)
+        self.assertGreater(metric_card.graphicsEffect().blurRadius(), 0)
+
+        QApplication.sendEvent(metric_card, QEvent(QEvent.Type.Leave))
+        QTest.qWait(250)
+        self.assertEqual(metric_card.graphicsEffect().blurRadius(), 0)
+
+        dashboard._select_page(1)
+        QApplication.sendEvent(
+            graph_card,
+            QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)),
+        )
+        QTest.qWait(250)
+        self.assertGreater(graph_card.graphicsEffect().blurRadius(), 0)
+
+    def test_clicking_graph_canvas_opens_fullscreen_and_escape_closes_it(self) -> None:
+        dashboard = self._create_dashboard()
+        dashboard.show()
+        dashboard._select_page(1)
+        graph = dashboard._graphs["memory"]
+
+        QTest.mouseClick(graph._canvas, Qt.MouseButton.LeftButton)
+
+        page = dashboard._fullscreen_graph_page
+        self.assertIsNotNone(page)
+        self.assertIs(dashboard._root_stack.currentWidget(), page)
+        self.assertIs(graph.parentWidget(), page)
+        dashboard.activateWindow()
+        QTest.qWait(20)
+        QTest.keyClick(dashboard, Qt.Key.Key_Escape)
+
+        self.assertIsNone(dashboard._fullscreen_graph_page)
+        self.assertIs(dashboard._root_stack.currentWidget(), dashboard._root_widget)
+        self.assertIs(graph.parentWidget(), dashboard._graphs_layout.parentWidget())
+        self.assertIsNotNone(dashboard._graph_zoom_animation)
+        self.assertGreater(
+            dashboard._graph_zoom_animation.startValue().width(),
+            dashboard._graph_zoom_animation.endValue().width(),
+        )
+        QTest.qWait(500)
+        self.assertIsNone(dashboard._graph_zoom_animation)
 
     def test_temperature_card_reports_when_no_sensors_are_available(self) -> None:
         with patch("src.ui.dashboard.get_temperature_readings", return_value=()):

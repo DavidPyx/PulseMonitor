@@ -45,9 +45,12 @@ management is available for the current Linux user. The dashboard also displays
 system uptime. Preferences are organized into General, Notifications,
 Appearance, and Startup categories. They save metric and process-list refresh
 intervals, notification thresholds, theme, custom interface and graph colors,
-and window geometry locally. Dark, light, ocean, forest, sunset, Liquid Glass,
-and Custom themes are available. Basic monitoring does not require an account
-or internet connection.
+and window geometry locally. Dark, light, ocean, forest, sunset, midnight,
+aurora, rose, sand, Liquid Glass, and Custom themes are available. Custom themes
+can be imported and exported as JSON files from Appearance preferences. Basic
+monitoring does not require an account or internet connection.
+The About preferences category displays the installed app version and project
+link.
 
 ## Architecture
 

@@ -116,6 +116,74 @@ _THEMES = {
         button_background="#352333",
         button_hover="#503244",
     ),
+    "midnight": ThemeColors(
+        background="#0b0b1c",
+        foreground="#f1efff",
+        heading="#fbfaff",
+        body="#b0adca",
+        muted="#918eae",
+        card="#15152a",
+        border="#302e4b",
+        badge_background="#201f38",
+        badge_foreground="#d0cdef",
+        icon_background="#292746",
+        nav_active_background="#302b55",
+        nav_active_border="#665a9d",
+        accent="#b7a5ff",
+        button_background="#201f38",
+        button_hover="#343251",
+    ),
+    "aurora": ThemeColors(
+        background="#071a1c",
+        foreground="#e9f8f2",
+        heading="#f4fff9",
+        body="#a6c5b8",
+        muted="#83a698",
+        card="#102725",
+        border="#24423b",
+        badge_background="#19342e",
+        badge_foreground="#c2ded2",
+        icon_background="#21443a",
+        nav_active_background="#1d493a",
+        nav_active_border="#4a8f70",
+        accent="#87e0b0",
+        button_background="#19342e",
+        button_hover="#285143",
+    ),
+    "rose": ThemeColors(
+        background="#1e111a",
+        foreground="#f8edf3",
+        heading="#fff6fa",
+        body="#c5a5b6",
+        muted="#a68597",
+        card="#2a1925",
+        border="#493043",
+        badge_background="#352333",
+        badge_foreground="#d9bfd0",
+        icon_background="#48283d",
+        nav_active_background="#51283f",
+        nav_active_border="#94506f",
+        accent="#ff9bc3",
+        button_background="#352333",
+        button_hover="#503044",
+    ),
+    "sand": ThemeColors(
+        background="#f4efe6",
+        foreground="#382d27",
+        heading="#2f251f",
+        body="#69564b",
+        muted="#826d61",
+        card="#fffaf2",
+        border="#e1d4c6",
+        badge_background="#f0e5d8",
+        badge_foreground="#735849",
+        icon_background="#f0dfd1",
+        nav_active_background="#f1ded0",
+        nav_active_border="#d4aa91",
+        accent="#a65331",
+        button_background="#f0e5d8",
+        button_hover="#ead8c8",
+    ),
     "liquid_glass": ThemeColors(
         background="#0a1124",
         foreground="#edf4ff",
@@ -170,6 +238,26 @@ def theme_colors(
     return _THEMES[theme]
 
 
+def contrast_text_color(background: str) -> str:
+    color = QColor(background)
+
+    def linearize(channel: float) -> float:
+        return (
+            channel / 12.92
+            if channel <= 0.04045
+            else ((channel + 0.055) / 1.055) ** 2.4
+        )
+
+    luminance = (
+        0.2126 * linearize(color.redF())
+        + 0.7152 * linearize(color.greenF())
+        + 0.0722 * linearize(color.blueF())
+    )
+    dark_contrast = (luminance + 0.05) / 0.05
+    light_contrast = 1.05 / (luminance + 0.05)
+    return "#101522" if dark_contrast >= light_contrast else "#F5F8FF"
+
+
 def stylesheet_for(
     theme: ThemeName,
     custom_colors: Mapping[str, str] | None = None,
@@ -181,11 +269,17 @@ def stylesheet_for(
         if QColor(colors.foreground).lightness() > 127
         else "chevron-down-dark.svg"
     )
+    tab_text_color = colors.body
+    selected_tab_text_color = colors.accent
+    if theme == "custom":
+        tab_text_color = contrast_text_color(colors.card)
+        selected_tab_text_color = contrast_text_color(colors.accent)
     arrow_path = (
         Path(__file__).resolve().parents[2] / "assets" / "icons" / arrow_icon
     ).as_posix()
     stylesheet = f"""
-        QWidget#dashboardRoot, QDialog#settingsDialog {{
+        QWidget#dashboardRoot, QWidget#fullscreenGraphPage,
+        QDialog#settingsDialog {{
             background-color: {colors.background};
             color: {colors.foreground};
             font-family: "Inter", "Segoe UI", sans-serif;
@@ -208,7 +302,8 @@ def stylesheet_for(
             font-weight: 700;
             letter-spacing: 1px;
         }}
-        QPushButton#settingsButton, QPushButton#exportStatisticsButton {{
+        QPushButton#settingsButton, QPushButton#exportStatisticsButton,
+        QPushButton#fullscreenBackButton {{
             background-color: {colors.button_background};
             border: 1px solid {colors.border};
             border-radius: 10px;
@@ -217,7 +312,8 @@ def stylesheet_for(
             font-weight: 600;
             padding: 9px 13px;
         }}
-        QPushButton#settingsButton:hover, QPushButton#exportStatisticsButton:hover {{
+        QPushButton#settingsButton:hover, QPushButton#exportStatisticsButton:hover,
+        QPushButton#fullscreenBackButton:hover {{
             background-color: {colors.button_hover};
         }}
         QLabel#pageTitle {{
@@ -274,6 +370,25 @@ def stylesheet_for(
         }}
         QLabel#dialogTitle {{
             font-size: 20px;
+        }}
+        QLabel#aboutName {{
+            color: {colors.heading};
+            font-size: 24px;
+            font-weight: 700;
+        }}
+        QLabel#aboutVersion {{
+            color: {colors.muted};
+            font-size: 13px;
+        }}
+        QLabel#aboutDescription {{
+            color: {colors.body};
+            font-size: 13px;
+        }}
+        QLabel#aboutProjectLink, QLabel#aboutProjectLink a {{
+            color: {colors.accent};
+            font-size: 13px;
+            font-weight: 600;
+            text-decoration: none;
         }}
         QLabel#settingsSectionHeading, QLabel#uptimeLabel {{
             color: {colors.muted};
@@ -400,7 +515,7 @@ def stylesheet_for(
             background-color: transparent;
             border: none;
             border-right: 1px solid {colors.border};
-            color: {colors.body};
+            color: {tab_text_color};
             padding: 9px 14px;
         }}
         QTabBar#settingsTabBar::tab:first {{
@@ -412,7 +527,7 @@ def stylesheet_for(
         }}
         QTabBar#settingsTabBar::tab:selected {{
             background-color: {colors.icon_background};
-            color: {colors.accent};
+            color: {selected_tab_text_color};
         }}
         QCheckBox {{
             color: {colors.body};
@@ -530,7 +645,7 @@ def stylesheet_for(
     """
     if theme == "liquid_glass":
         stylesheet += """
-        QWidget#dashboardRoot {
+        QWidget#dashboardRoot, QWidget#fullscreenGraphPage {
             background: qlineargradient(
                 x1: 0, y1: 0, x2: 1, y2: 1,
                 stop: 0 #111a36,
@@ -583,15 +698,6 @@ def stylesheet_for(
         QLabel#metricValue[metricKey="temperature"] {
             color: #f5cb91;
         }
-        QFrame#metricCard:hover {
-            background: qlineargradient(
-                x1: 0, y1: 0, x2: 1, y2: 1,
-                stop: 0 rgba(245, 250, 255, 0.24),
-                stop: 0.5 rgba(155, 193, 255, 0.14),
-                stop: 1 rgba(118, 163, 232, 0.09)
-            );
-            border-color: rgba(232, 244, 255, 0.46);
-        }
         QFrame#statusCard {
             background: qlineargradient(
                 x1: 0, y1: 0, x2: 1, y2: 0.9,
@@ -612,9 +718,6 @@ def stylesheet_for(
             );
             border: 1px solid rgba(220, 237, 255, 0.29);
             border-radius: 18px;
-        }
-        QFrame#liveGraphCard:hover {
-            border-color: rgba(221, 239, 255, 0.48);
         }
         QLabel#brandMark {
             background: qlineargradient(
@@ -638,6 +741,7 @@ def stylesheet_for(
             color: #e7f2ff;
         }
         QPushButton#settingsButton, QPushButton#exportStatisticsButton,
+        QPushButton#fullscreenBackButton,
         QDialogButtonBox QPushButton {
             background: qlineargradient(
                 x1: 0, y1: 0, x2: 0, y2: 1,
@@ -649,6 +753,7 @@ def stylesheet_for(
             border-radius: 13px;
         }
         QPushButton#settingsButton:hover, QPushButton#exportStatisticsButton:hover,
+        QPushButton#fullscreenBackButton:hover,
         QDialogButtonBox QPushButton:hover {
             background: qlineargradient(
                 x1: 0, y1: 0, x2: 0, y2: 1,

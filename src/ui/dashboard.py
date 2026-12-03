@@ -9,7 +9,9 @@ from PySide6.QtCore import (
     QByteArray,
     QEasingCurve,
     QObject,
+    QPoint,
     QPropertyAnimation,
+    QRect,
     QThread,
     QSize,
     Signal,
@@ -22,10 +24,12 @@ from PySide6.QtGui import (
     QCloseEvent,
     QColor,
     QIcon,
+    QKeySequence,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QShortcut,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
@@ -58,6 +62,7 @@ from src.core.temperature_units import (
     unit_symbol,
 )
 from src.ui.components.live_graph import GraphSeries, LiveGraph
+from src.ui.components.hover_highlight_frame import HoverHighlightFrame
 from src.ui.components.smooth_scroll_area import SmoothScrollArea
 from src.ui.components.smooth_scroll_table import SmoothScrollTable
 from src.monitoring.cpu import get_cpu_model, get_cpu_usage
@@ -81,7 +86,7 @@ from src.services.statistics_export import export_statistics_csv
 from src.services.settings import SettingsService
 from src.ui.process_manager import ProcessManagerPage
 from src.ui.settings import SettingsDialog
-from src.ui.theme import stylesheet_for, theme_colors
+from src.ui.theme import contrast_text_color, stylesheet_for, theme_colors
 
 logger = logging.getLogger(__name__)
 
@@ -105,10 +110,17 @@ class _MetricsSample:
     uptime_seconds: float | None = None
 
 
+class _MetricCard(HoverHighlightFrame):
+    def __init__(self, highlight_color: str) -> None:
+        super().__init__(highlight_color)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click to view this metric graph full screen")
+
+
 class _MetricsLoadWorker(QObject):
     finished = Signal(object)
 
-    def __init__(self) -> None:
+    def __init__(self, settings: SettingsService | None = None) -> None:
         super().__init__()
         self._network_monitor = NetworkRateMonitor()
 
@@ -228,7 +240,7 @@ class Dashboard(QMainWindow):
         self._threshold_notifications = ThresholdNotificationMonitor(
             self._notification_service.notify
         )
-        self._settings = SettingsService()
+        self._settings = settings if settings is not None else SettingsService()
         self._temperature_unit: TemperatureUnit = self._settings.temperature_unit()
         self._last_temperature_readings: tuple[TemperatureReading, ...] = ()
         self._overheat_alert_threshold_c = (
@@ -275,8 +287,18 @@ class Dashboard(QMainWindow):
         self._metric_values: dict[str, QLabel] = {}
         self._metric_states: dict[str, QLabel] = {}
         self._metric_details: dict[str, QLabel] = {}
+        self._metric_cards: dict[str, _MetricCard] = {}
         self._graphs: dict[str, LiveGraph] = {}
         self._graph_default_series: dict[str, tuple[GraphSeries, ...]] = {}
+        self._graph_positions: dict[str, tuple[int, int]] = {}
+        self._graphs_layout: QGridLayout | None = None
+        self._fullscreen_graph_page: QWidget | None = None
+        self._fullscreen_graph_key: str | None = None
+        self._fullscreen_graph_source: QWidget | None = None
+        self._fullscreen_escape_shortcut: QShortcut | None = None
+        self._graph_zoom_preview: QLabel | None = None
+        self._graph_zoom_animation: QPropertyAnimation | None = None
+        self._graph_zoom_graph: LiveGraph | None = None
         try:
             self._cpu_model = get_cpu_model() or "Processor model unavailable"
         except OSError:
@@ -295,10 +317,16 @@ class Dashboard(QMainWindow):
             else None
         )
         root.setStyleSheet(stylesheet_for(selected_theme, selected_custom_colors))
-        navigation_accent = theme_colors(
+        navigation_colors = theme_colors(
             selected_theme,
             selected_custom_colors,
-        ).accent
+        )
+        self._theme_accent = navigation_colors.accent
+        self._navigation_selected_icon_color = (
+            contrast_text_color(navigation_colors.nav_active_background)
+            if selected_theme == "custom"
+            else navigation_colors.accent
+        )
 
         layout = QVBoxLayout(root)
         layout.setContentsMargins(40, 24, 40, 28)
@@ -317,7 +345,7 @@ class Dashboard(QMainWindow):
 
         self._menu_button = QToolButton(self._sidebar)
         self._menu_button.setObjectName("menuButton")
-        self._menu_button.setIcon(_navigation_icon("menu", navigation_accent))
+        self._menu_button.setIcon(_navigation_icon("menu", self._theme_accent))
         self._menu_button.setIconSize(QSize(22, 22))
         self._menu_button.setMinimumSize(44, 44)
         self._menu_button.setToolTip("Expand navigation")
@@ -343,7 +371,7 @@ class Dashboard(QMainWindow):
         for index, (label, icon_name) in enumerate(navigation_items):
             button = QToolButton(self._sidebar)
             button.setObjectName("navigationButton")
-            button.setIcon(_navigation_icon(icon_name, navigation_accent))
+            button.setIcon(_navigation_icon(icon_name, self._theme_accent))
             button.setIconSize(QSize(22, 22))
             button.setToolButtonStyle(
                 Qt.ToolButtonStyle.ToolButtonIconOnly
@@ -397,7 +425,9 @@ class Dashboard(QMainWindow):
         navigation_layout.addWidget(self._page_stack, 1)
         layout.addLayout(navigation_layout, 1)
 
-        self.setCentralWidget(root)
+        self._root_stack = QStackedWidget()
+        self._root_stack.addWidget(root)
+        self.setCentralWidget(self._root_stack)
         geometry = self._settings.window_geometry()
         if geometry is not None and not self.restoreGeometry(geometry):
             logger.warning("Unable to restore saved window geometry")
@@ -462,7 +492,16 @@ class Dashboard(QMainWindow):
 
     def _select_page(self, index: int) -> None:
         for page_index, button in enumerate(self._navigation_buttons):
-            button.setChecked(page_index == index)
+            selected = page_index == index
+            button.setChecked(selected)
+            icon_color = (
+                self._navigation_selected_icon_color
+                if selected
+                else self._theme_accent
+            )
+            button.setIcon(
+                _navigation_icon(self._navigation_icon_names[page_index], icon_color)
+            )
         if index == self._page_stack.currentIndex():
             return
 
@@ -515,8 +554,14 @@ class Dashboard(QMainWindow):
             ("temperature", "Temperature"),
         )
         for index, (key, name) in enumerate(metric_names):
+            card = self._create_metric_card(key, name)
+            card.clicked.connect(
+                lambda metric_key=key, clicked_card=card: (
+                    self._show_graph_fullscreen(metric_key, clicked_card)
+                )
+            )
             metrics.addWidget(
-                self._create_metric_card(key, name),
+                card,
                 index // 3,
                 index % 3,
             )
@@ -597,9 +642,11 @@ class Dashboard(QMainWindow):
         )
         graphs = QGridLayout()
         graphs.setSpacing(16)
+        self._graphs_layout = graphs
         for index, (key, title_text, series, maximum, unit) in enumerate(
             graph_definitions
         ):
+            self._graph_positions[key] = (index // 3, index % 3)
             self._graph_default_series[key] = series
             graph = LiveGraph(
                 title_text,
@@ -608,6 +655,11 @@ class Dashboard(QMainWindow):
                 unit=unit,
             )
             self._graphs[key] = graph
+            graph.clicked.connect(
+                lambda graph_key=key, clicked_graph=graph: (
+                    self._show_graph_fullscreen(graph_key, clicked_graph)
+                )
+            )
             graphs.addWidget(graph, index // 3, index % 3)
         graphs.setRowStretch(0, 1)
         graphs.setRowStretch(1, 1)
@@ -616,6 +668,208 @@ class Dashboard(QMainWindow):
         graphs.setColumnStretch(2, 1)
         layout.addLayout(graphs, 1)
         return page
+
+    def _show_graph_fullscreen(self, key: str, source: QWidget) -> None:
+        if (
+            self._fullscreen_graph_page is not None
+            and self._fullscreen_graph_key == key
+        ):
+            return
+        if self._fullscreen_graph_page is not None:
+            self._restore_fullscreen_graph(
+                self._fullscreen_graph_key,
+                animate=False,
+            )
+        else:
+            self._stop_graph_zoom()
+
+        graph = self._graphs[key]
+        graphs_layout = self._graphs_layout
+        if graphs_layout is None:
+            raise RuntimeError("The live graph layout has not been initialized")
+        source_geometry = QRect(
+            source.mapToGlobal(QPoint(0, 0)),
+            source.size(),
+        )
+        source_snapshot = source.grab()
+        graphs_layout.removeWidget(graph)
+
+        page = QWidget()
+        page.setObjectName("fullscreenGraphPage")
+        page.setStyleSheet(self._root_widget.styleSheet())
+
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(28, 24, 28, 24)
+        page_layout.setSpacing(16)
+        header = QHBoxLayout()
+        header.addStretch(1)
+        back_button = QPushButton("Back to dashboard", page)
+        back_button.setObjectName("fullscreenBackButton")
+        back_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        back_button.clicked.connect(
+            lambda: self._restore_fullscreen_graph(key)
+        )
+        header.addWidget(back_button)
+        page_layout.addLayout(header)
+
+        graph.setParent(page)
+        page_layout.addWidget(graph, 1)
+
+        self._fullscreen_graph_page = page
+        self._fullscreen_graph_key = key
+        self._fullscreen_graph_source = source
+        self._root_stack.addWidget(page)
+        self._root_stack.setCurrentWidget(page)
+        graph.show()
+        page_layout.activate()
+        target_geometry = graph.geometry()
+        graph.hide()
+
+        start_geometry = QRect(
+            page.mapFromGlobal(source_geometry.topLeft()),
+            source_geometry.size(),
+        )
+        self._start_graph_zoom(
+            graph,
+            page,
+            source_snapshot,
+            start_geometry,
+            target_geometry,
+        )
+        self._fullscreen_escape_shortcut = QShortcut(
+            QKeySequence(Qt.Key.Key_Escape),
+            page,
+        )
+        self._fullscreen_escape_shortcut.setContext(
+            Qt.ShortcutContext.WindowShortcut
+        )
+        self._fullscreen_escape_shortcut.activated.connect(
+            lambda: self._restore_fullscreen_graph(key)
+        )
+
+    def _start_graph_zoom(
+        self,
+        graph: LiveGraph,
+        parent: QWidget,
+        snapshot: QPixmap,
+        start_geometry: QRect,
+        end_geometry: QRect,
+    ) -> None:
+        preview = QLabel(parent)
+        preview.setObjectName("graphZoomPreview")
+        preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        preview.setPixmap(snapshot)
+        preview.setScaledContents(True)
+        preview.setGeometry(start_geometry)
+        preview.show()
+        preview.raise_()
+        self._graph_zoom_preview = preview
+
+        animation = QPropertyAnimation(preview, b"geometry", self)
+        animation.setDuration(320)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.setStartValue(start_geometry)
+        animation.setEndValue(end_geometry)
+        animation.finished.connect(
+            lambda: self._finish_graph_zoom(graph, preview, animation)
+        )
+        self._graph_zoom_animation = animation
+        self._graph_zoom_graph = graph
+        animation.start()
+
+    def _restore_fullscreen_graph(
+        self,
+        key: str | None,
+        *,
+        animate: bool = True,
+    ) -> None:
+        if key is None:
+            return
+        graph = self._graphs[key]
+        self._stop_graph_zoom()
+        page = self._fullscreen_graph_page
+        if page is None:
+            return
+        source = self._fullscreen_graph_source
+        animate_zoom_out = (
+            animate and not self._shutdown_complete and source is not None
+        )
+        fullscreen_geometry: QRect | None = None
+        graph_snapshot: QPixmap | None = None
+        if animate_zoom_out:
+            fullscreen_geometry = QRect(
+                graph.mapToGlobal(QPoint(0, 0)),
+                graph.size(),
+            )
+            graph_snapshot = graph.grab()
+
+        if page is not None and page.layout() is not None:
+            page.layout().removeWidget(graph)
+
+        graphs_layout = self._graphs_layout
+        if graphs_layout is None:
+            raise RuntimeError("The live graph layout has not been initialized")
+        graphs_layout.addWidget(graph, *self._graph_positions[key])
+
+        self._root_stack.setCurrentWidget(self._root_widget)
+        graph.show()
+        graphs_layout.activate()
+        self._root_stack.removeWidget(page)
+        page.deleteLater()
+        self._fullscreen_graph_page = None
+        self._fullscreen_graph_key = None
+        self._fullscreen_graph_source = None
+        self._fullscreen_escape_shortcut = None
+        if (
+            animate_zoom_out
+            and source is not None
+            and fullscreen_geometry is not None
+            and graph_snapshot is not None
+        ):
+            source_geometry = QRect(
+                source.mapToGlobal(QPoint(0, 0)),
+                source.size(),
+            )
+            start_geometry = QRect(
+                self._root_stack.mapFromGlobal(fullscreen_geometry.topLeft()),
+                fullscreen_geometry.size(),
+            )
+            end_geometry = QRect(
+                self._root_stack.mapFromGlobal(source_geometry.topLeft()),
+                source_geometry.size(),
+            )
+            self._start_graph_zoom(
+                graph,
+                self._root_stack,
+                graph_snapshot,
+                start_geometry,
+                end_geometry,
+            )
+
+    def _stop_graph_zoom(self) -> None:
+        animation = self._graph_zoom_animation
+        preview = self._graph_zoom_preview
+        graph = self._graph_zoom_graph
+        if animation is None or preview is None or graph is None:
+            return
+        animation.stop()
+        self._finish_graph_zoom(graph, preview, animation)
+
+    def _finish_graph_zoom(
+        self,
+        graph: LiveGraph,
+        preview: QLabel,
+        animation: QPropertyAnimation,
+    ) -> None:
+        if self._graph_zoom_preview is not preview:
+            return
+        self._graph_zoom_preview = None
+        self._graph_zoom_animation = None
+        self._graph_zoom_graph = None
+        graph.show()
+        preview.hide()
+        preview.deleteLater()
+        animation.deleteLater()
 
     @staticmethod
     def _series_for_theme(
@@ -713,11 +967,13 @@ class Dashboard(QMainWindow):
         header.addWidget(settings_button)
         return header
 
-    def _create_metric_card(self, key: str, name: str) -> QFrame:
-        card = QFrame()
+    def _create_metric_card(self, key: str, name: str) -> _MetricCard:
+        card = _MetricCard(self._theme_accent)
         card.setObjectName("metricCard")
+        card.setProperty("metricKey", key)
         card.setMinimumHeight(176)
         card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._metric_cards[key] = card
 
         content = QVBoxLayout(card)
         content.setContentsMargins(20, 18, 20, 18)
@@ -1161,13 +1417,27 @@ class Dashboard(QMainWindow):
                 else None
             )
             self._root_widget.setStyleSheet(stylesheet_for(theme, custom_colors))
-            accent = theme_colors(theme, custom_colors).accent
+            colors = theme_colors(theme, custom_colors)
+            accent = colors.accent
+            self._theme_accent = accent
+            self._navigation_selected_icon_color = (
+                contrast_text_color(colors.nav_active_background)
+                if theme == "custom"
+                else accent
+            )
             self._menu_button.setIcon(_navigation_icon("menu", accent))
+            for card in self._metric_cards.values():
+                card.set_highlight_color(accent)
             for button, icon_name in zip(
                 self._navigation_buttons,
                 self._navigation_icon_names,
             ):
-                button.setIcon(_navigation_icon(icon_name, accent))
+                icon_color = (
+                    self._navigation_selected_icon_color
+                    if button.isChecked()
+                    else accent
+                )
+                button.setIcon(_navigation_icon(icon_name, icon_color))
             for key, graph in self._graphs.items():
                 default_series = self._graph_default_series[key]
                 themed_series = self._series_for_theme(
@@ -1229,6 +1499,13 @@ class Dashboard(QMainWindow):
         if self._shutdown_complete:
             return
         self._shutdown_complete = True
+        if self._fullscreen_graph_page is not None:
+            self._restore_fullscreen_graph(
+                self._fullscreen_graph_key,
+                animate=False,
+            )
+        else:
+            self._stop_graph_zoom()
         self._timer.stop()
         self._process_timer.stop()
         if self._metrics_thread.isRunning():

@@ -8,7 +8,15 @@ from typing import Sequence
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QWidget,
+    QVBoxLayout,
+)
+
+from src.ui.components.hover_highlight_frame import HoverHighlightFrame
 
 
 @dataclass(frozen=True)
@@ -127,7 +135,7 @@ class _GraphCanvas(QWidget):
             painter.drawPath(path)
 
 
-class LiveGraph(QFrame):
+class LiveGraph(HoverHighlightFrame):
     """Card containing a rolling graph and its legend."""
 
     def __init__(
@@ -139,13 +147,19 @@ class LiveGraph(QFrame):
         unit: str = "",
         max_samples: int = 60,
     ) -> None:
-        super().__init__()
         if not series:
             raise ValueError("A live graph requires at least one series")
         if max_samples < 2:
             raise ValueError("A live graph requires at least two samples")
 
+        super().__init__(series[0].color)
         self.setObjectName("liveGraphCard")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click to view this graph full screen")
+        self.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Expanding,
+        )
         self._title = title
         self._series = series
         self._unit = unit
@@ -196,6 +210,7 @@ class LiveGraph(QFrame):
             GraphSeries(series.label, color)
             for series, color in zip(self._series, colors)
         )
+        self.set_highlight_color(self._series[0].color)
         self._canvas.set_series(self._series)
         for label, series in zip(self._legend_labels, self._series):
             label.setStyleSheet(f"color: {series.color};")
